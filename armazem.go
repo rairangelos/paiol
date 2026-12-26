@@ -56,6 +56,7 @@ type Armazem struct {
 	db       *bolt.DB
 	minLivre int64
 	apagaJa  bool // servidor único: não precisa guardar marca de exclusão
+	p        porao
 }
 
 func abrirArmazem(dir string, minLivre int64, apagaJa bool) (*Armazem, error) {
@@ -78,7 +79,7 @@ func abrirArmazem(dir string, minLivre int64, apagaJa bool) (*Armazem, error) {
 	}
 	db.MaxBatchDelay = 2 * time.Millisecond
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, b := range [][]byte{bktMeta, bktBlobs, bktEstado} {
+		for _, b := range [][]byte{bktMeta, bktBlobs, bktEstado, bktUso, bktFrios} {
 			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
 				return err
 			}
@@ -138,8 +139,8 @@ func (a *Armazem) versoes(ks [][2]string) ([]string, error) {
 // outro mais antigo.
 func (a *Armazem) confirmar(m *Meta) error {
 	if m.Blob != "" {
-		p, err := a.caminho(m.Blob)
-		if err != nil {
+		p, _, err := a.achar(m.Blob)
+		if errors.Is(err, errIDInvalido) {
 			return err
 		}
 		st, err := os.Stat(p)
@@ -169,7 +170,7 @@ func (a *Armazem) confirmar(m *Meta) error {
 			}
 			if x.Blob != m.Blob {
 				apagar = x.Blob
-				if err := bl.Delete([]byte(x.Blob)); err != nil {
+				if err := esquecerBlob(tx, x.Blob); err != nil {
 					return err
 				}
 			}
@@ -177,6 +178,13 @@ func (a *Armazem) confirmar(m *Meta) error {
 		if m.Blob != "" {
 			if err := bl.Put([]byte(m.Blob), id); err != nil {
 				return err
+			}
+			if a.p.dir != "" {
+				if _, frio, _ := a.achar(m.Blob); frio { // SSD cheio: foi direto ao porão
+					if err := tx.Bucket(bktFrios).Put([]byte(m.Blob), numero(tamCifrado(m.Tam))); err != nil {
+						return err
+					}
+				}
 			}
 		}
 		if m.Del && a.apagaJa {
@@ -206,7 +214,7 @@ func (a *Armazem) descartar(b, k, versao string) error {
 		}
 		if x.Blob != "" {
 			apagar = x.Blob
-			if err := tx.Bucket(bktBlobs).Delete([]byte(x.Blob)); err != nil {
+			if err := esquecerBlob(tx, x.Blob); err != nil {
 				return err
 			}
 		}
@@ -284,9 +292,11 @@ func (a *Armazem) caminho(id string) (string, error) {
 	return filepath.Join(a.dir, "blobs", id[:2], id[2:4], id), nil
 }
 
-func (a *Armazem) disco() (livre, total int64) {
+func (a *Armazem) disco() (livre, total int64) { return discoDe(a.dir) }
+
+func discoDe(dir string) (livre, total int64) {
 	var s syscall.Statfs_t
-	if syscall.Statfs(a.dir, &s) != nil {
+	if syscall.Statfs(dir, &s) != nil {
 		return 0, 0
 	}
 	return int64(s.Bavail) * int64(s.Bsize), int64(s.Blocks) * int64(s.Bsize)
@@ -308,10 +318,15 @@ func (a *Armazem) gravarBlob(id string, r io.Reader, shaEsperado string) (string
 	if err != nil {
 		return "", 0, err
 	}
+	raiz := a.dir
 	if l, _ := a.disco(); l < a.minLivre {
-		return "", 0, errSemEspaco
+		// Disco rápido cheio: melhor guardar no lento do que recusar.
+		if l, _ := discoDe(a.p.dir); a.p.dir == "" || l < a.minLivre {
+			return "", 0, errSemEspaco
+		}
+		raiz, dest = a.p.dir, caminhoEm(a.p.dir, id)
 	}
-	f, err := os.CreateTemp(filepath.Join(a.dir, "tmp"), id)
+	f, err := os.CreateTemp(filepath.Join(raiz, "tmp"), id)
 	if err != nil {
 		return "", 0, err
 	}
@@ -332,26 +347,20 @@ func (a *Armazem) gravarBlob(id string, r io.Reader, shaEsperado string) (string
 	if err := f.Sync(); err != nil {
 		return "", 0, err
 	}
-	pasta := filepath.Dir(dest)
-	if _, err := os.Stat(pasta); err != nil {
-		if err := os.MkdirAll(pasta, 0o700); err != nil {
-			return "", 0, err
-		}
-		sincronizarPasta(filepath.Dir(pasta))
-		sincronizarPasta(filepath.Join(a.dir, "blobs"))
-	}
-	if err := os.Rename(f.Name(), dest); err != nil {
-		return "", 0, err
-	}
-	return soma, n, sincronizarPasta(pasta)
+	return soma, n, publicarArquivo(f.Name(), dest, raiz)
 }
 
 func (a *Armazem) abrirBlob(id string, de int64) (io.ReadCloser, error) {
-	p, err := a.caminho(id)
-	if err != nil {
+	p, _, err := a.achar(id)
+	if errors.Is(err, errIDInvalido) {
 		return nil, err
 	}
 	f, err := os.Open(p)
+	if errors.Is(err, fs.ErrNotExist) { // pode ter mudado de disco agora mesmo
+		if p, _, err = a.achar(id); err == nil {
+			f, err = os.Open(p)
+		}
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, errNaoExiste
 	} else if err != nil {
@@ -367,12 +376,23 @@ func (a *Armazem) abrirBlob(id string, de int64) (io.ReadCloser, error) {
 func (a *Armazem) apagarBlob(id string) {
 	if p, err := a.caminho(id); err == nil {
 		os.Remove(p)
+		if a.p.dir != "" {
+			os.Remove(caminhoEm(a.p.dir, id))
+		}
 	}
 }
 
 // limparOrfaos apaga arquivos que nenhum registro usa há mais de um dia.
 func (a *Armazem) limparOrfaos() (n int) {
-	filepath.WalkDir(filepath.Join(a.dir, "blobs"), func(p string, d fs.DirEntry, err error) error {
+	n = a.limparOrfaosEm(a.dir)
+	if a.p.dir != "" {
+		n += a.limparOrfaosEm(a.p.dir)
+	}
+	return
+}
+
+func (a *Armazem) limparOrfaosEm(dir string) (n int) {
+	filepath.WalkDir(filepath.Join(dir, "blobs"), func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
 		}

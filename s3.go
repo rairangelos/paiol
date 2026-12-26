@@ -20,6 +20,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -41,6 +43,7 @@ const (
 type Balde struct {
 	Criado  int64       `json:"criado"`
 	Publico bool        `json:"publico,omitempty"`
+	Porao   *float64    `json:"porao,omitempty"` // dias; nil = padrão da instalação, 0 = desligado
 	Cors    []RegraCors `json:"cors,omitempty"`
 }
 
@@ -59,14 +62,16 @@ type xmlCors struct {
 }
 
 type Servidor struct {
-	cfg       *Config
-	c         *Cluster
-	kekChaves []byte
-	chaves    cache[credencial]
-	baldes    cache[*Balde]
-	vagas     chan struct{}
-	anonimos  chan struct{} // teto separado, para o público não ocupar tudo
-	saude     cache[bool]
+	cfg        *Config
+	c          *Cluster
+	kekChaves  []byte
+	chaves     cache[credencial]
+	baldes     cache[*Balde]
+	vagas      chan struct{}
+	anonimos   chan struct{} // teto separado, para o público não ocupar tudo
+	saude      cache[bool]
+	varrendo   sync.Mutex
+	esvaziando atomic.Bool
 }
 
 func novoServidor(cfg *Config, c *Cluster) *Servidor {

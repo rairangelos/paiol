@@ -10,7 +10,9 @@ services:
     image: paiol
     restart: unless-stopped
     env_file: .env
-    volumes: ["dados:/dados"]
+    volumes:
+      - "${PAIOL_PASTA_DADOS:-dados}:/dados"   # disco rápido
+      - "${PAIOL_PASTA_PORAO:-porao}:/porao"   # segundo disco; só é usado se PAIOL_PORAO=/porao
     ports:
       - "127.0.0.1:9000:9000"
       - "${IP_PRIVADO:?coloque IP_PRIVADO no arquivo .env}:9001:9001"   # nunca exponha na internet
@@ -32,4 +34,5 @@ services:
 
 volumes:
   dados:
+  porao:
   caddy:

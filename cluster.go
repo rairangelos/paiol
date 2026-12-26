@@ -264,7 +264,7 @@ func (l *leitorVigiado) Close() error { l.t.Stop(); l.cancel(); return l.ReadClo
 
 func (c *Cluster) noLerBlob(ctx context.Context, n *No, id string, de int64) (io.ReadCloser, error) {
 	if n.local {
-		return c.arm.abrirBlob(id, de)
+		return c.arm.abrirUso(id, de)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	t := time.AfterFunc(15*time.Second, cancel)
@@ -360,7 +360,7 @@ func (c *Cluster) manipuladorInterno() http.Handler {
 			responder(respBlob{s, t}, err)
 		case ehBlob && r.Method == "GET":
 			de, _ := strconv.ParseInt(q.Get("de"), 10, 64)
-			f, err := c.arm.abrirBlob(id, max(de, 0))
+			f, err := c.arm.abrirUso(id, max(de, 0))
 			if err != nil {
 				responder(nil, err)
 				return
@@ -931,6 +931,10 @@ func (c *Cluster) pedirReparo() {
 type Estado struct {
 	Servidor    string `json:"servidor"`
 	NoAr        bool   `json:"no_ar"`
+	Frios       int64  `json:"porao_arquivos"`
+	FriosTam    int64  `json:"porao_bytes"`
+	PoraoLivre  int64  `json:"porao_livre"`
+	PoraoTotal  int64  `json:"porao_total"`
 	Livre       int64  `json:"livre"`
 	Total       int64  `json:"total"`
 	Corrompidos int64  `json:"leituras_corrompidas"`
@@ -951,7 +955,12 @@ func (c *Cluster) config() string {
 
 func (c *Cluster) estadoLocal() Estado {
 	l, t := c.arm.disco()
-	return Estado{Servidor: c.eu.url, NoAr: true, Livre: l, Total: t, Corrompidos: c.corrompidos.Load(), Reparo: c.ultReparo.Load(), Hora: time.Now().UnixMilli(), Config: c.config()}
+	e := Estado{}
+	if c.arm.p.dir != "" {
+		e.Frios, e.FriosTam = c.arm.friosCache()
+		e.PoraoLivre, e.PoraoTotal = discoDe(c.arm.p.dir)
+	}
+	return Estado{Frios: e.Frios, FriosTam: e.FriosTam, PoraoLivre: e.PoraoLivre, PoraoTotal: e.PoraoTotal, Servidor: c.eu.url, NoAr: true, Livre: l, Total: t, Corrompidos: c.corrompidos.Load(), Reparo: c.ultReparo.Load(), Hora: time.Now().UnixMilli(), Config: c.config()}
 }
 
 func (c *Cluster) estados(ctx context.Context) []Estado {
@@ -1095,6 +1104,9 @@ func (c *Cluster) curar(ctx context.Context, m *Meta) bool {
 		_, _, err = c.arm.gravarBlob(m.Blob, r, m.Sha)
 		r.Close()
 		if err == nil {
+			c.arm.trocarCopia(m.Blob)
+		}
+		if err == nil {
 			return true
 		}
 	}
@@ -1103,7 +1115,7 @@ func (c *Cluster) curar(ctx context.Context, m *Meta) bool {
 
 // vistoriar relê todos os arquivos locais, confere o SHA-256 e troca os
 // danificados por uma cópia boa de outro servidor.
-func (c *Cluster) vistoriar(ctx context.Context, porSegundo int64) (ruins, curados int) {
+func (c *Cluster) vistoriar(ctx context.Context) (ruins, curados int) {
 	c.arm.percorrer(200, func(ms []*Meta) error {
 		for _, m := range ms {
 			if m.Blob == "" {
@@ -1113,14 +1125,10 @@ func (c *Cluster) vistoriar(ctx context.Context, porSegundo int64) (ruins, curad
 				return ctx.Err()
 			}
 			h := sha256.New()
-			ini := time.Now()
 			f, err := c.arm.abrirBlob(m.Blob, 0)
 			if err == nil {
-				_, err = io.Copy(h, f)
+				_, err = c.arm.copiarManso(h, f)
 				f.Close()
-			}
-			if porSegundo > 0 {
-				time.Sleep(time.Duration(float64(m.Tam)/float64(porSegundo)*float64(time.Second)) - time.Since(ini))
 			}
 			if err == nil && hex.EncodeToString(h.Sum(nil)) == m.Sha {
 				continue
@@ -1158,7 +1166,7 @@ func (c *Cluster) rotinas(ctx context.Context, reparoCada time.Duration) {
 			ult, _ := strconv.ParseInt(string(c.arm.estado("vistoria")), 10, 64)
 			if time.Since(time.Unix(ult, 0)) > 7*24*time.Hour {
 				if ult > 0 {
-					ruins, cur := c.vistoriar(ctx, 50<<20)
+					ruins, cur := c.vistoriar(ctx)
 					slog.Info("vistoria terminada", "danificados", ruins, "recuperados", cur)
 				}
 				if ctx.Err() == nil {

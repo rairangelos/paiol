@@ -25,9 +25,10 @@ import (
 	"syscall"
 	"text/tabwriter"
 	"time"
+	_ "time/tzdata" // para a hora local funcionar em contêiner vazio
 )
 
-var versao = "0.1.1"
+var versao = "0.2.0"
 
 type Config struct {
 	Dados, Porta, Acesso, Segredo, Regiao, Dominio string
@@ -36,6 +37,10 @@ type Config struct {
 	Servidores                                     []string
 	Eu, PortaInterna                               string
 	Copias, MaxPedidos                             int
+	Porao                                          string
+	PoraoDias                                      float64
+	PoraoHora                                      int
+	PoraoMin                                       int64
 	AdminRemoto                                    bool
 	MinLivre                                       int64
 	Reparo                                         time.Duration
@@ -82,6 +87,16 @@ func lerConfig() (*Config, error) {
 		}
 		return n
 	}
+	c.Porao = amb("PAIOL_PORAO", "")
+	c.PoraoHora = num("PAIOL_PORAO_HORA", "3") % 24
+	c.PoraoMin = int64(num("PAIOL_PORAO_MIN_KB", "128")) << 10
+	// Desligado, a não ser que a pessoa escolha os dias.
+	if c.PoraoDias, err = lerDias(amb("PAIOL_PORAO_DIAS", "0")); err != nil {
+		return nil, fmt.Errorf("PAIOL_PORAO_DIAS: %w", err)
+	}
+	if c.PoraoDias > 0 && c.Porao == "" {
+		return nil, errors.New("PAIOL_PORAO_DIAS precisa de PAIOL_PORAO, a pasta do segundo disco")
+	}
 	c.MaxPedidos = max(num("PAIOL_MAX_PEDIDOS", "1000"), 1)
 	c.MinLivre = int64(num("PAIOL_MIN_LIVRE_MB", "1024")) << 20
 	c.Reparo = time.Duration(max(num("PAIOL_REPARO_SEGUNDOS", "600"), 1)) * time.Second
@@ -118,12 +133,23 @@ func lerConfig() (*Config, error) {
 	return c, nil
 }
 
+func lerDias(s string) (float64, error) {
+	d, err := strconv.ParseFloat(strings.Replace(s, ",", ".", 1), 64)
+	if err != nil || !(d >= 0 && d <= 36500) {
+		return 0, errors.New("número de dias inválido")
+	}
+	return d, nil
+}
+
 func montar(cfg *Config) (*Servidor, error) {
 	arm, err := abrirArmazem(cfg.Dados, cfg.MinLivre, len(cfg.Servidores) == 1)
 	if err != nil {
 		return nil, err
 	}
 	falha := func(err error) (*Servidor, error) { arm.db.Close(); return nil, err }
+	if err := arm.prepararPorao(cfg.Porao, cfg.PoraoMin); err != nil {
+		return falha(err)
+	}
 	prova := derivar(cfg.Mestra, "prova")
 	if v := arm.estado("prova"); len(v) == 0 {
 		if err := arm.gravarEstado("prova", prova); err != nil {
@@ -186,6 +212,7 @@ func servir() error {
 		}
 	}
 	s.c.rotinas(ctx, cfg.Reparo)
+	s.rotinaPorao(ctx)
 	slog.Info("Paiol no ar", "versao", versao, "porta", cfg.Porta, "servidores", len(cfg.Servidores), "copias", cfg.Copias)
 	select {
 	case err := <-erros:
@@ -198,6 +225,7 @@ func servir() error {
 	for _, x := range srvs {
 		x.Shutdown(fim)
 	}
+	s.c.arm.salvarUsos()
 	return nil
 }
 
@@ -209,6 +237,7 @@ type pedidoAdmin struct {
 	ID     string   `json:"id,omitempty"`
 	Baldes []string `json:"baldes,omitempty"`
 	Nivel  string   `json:"nivel,omitempty"`
+	Dias   *float64 `json:"dias,omitempty"`
 }
 
 type infoChave struct {
@@ -220,9 +249,17 @@ type infoChave struct {
 }
 
 type infoBalde struct {
-	Nome    string `json:"nome"`
-	Publico bool   `json:"publico"`
-	Criado  int64  `json:"criado"`
+	Nome    string   `json:"nome"`
+	Publico bool     `json:"publico"`
+	Criado  int64    `json:"criado"`
+	Porao   *float64 `json:"porao"`
+}
+
+type infoPorao struct {
+	Tem     bool    `json:"tem"`
+	Padrao  float64 `json:"padrao"`
+	Movidos int     `json:"movidos"`
+	Bytes   int64   `json:"bytes"`
 }
 
 func novaCredencial() (id, seg string) {
@@ -293,13 +330,32 @@ func (s *Servidor) admin(w http.ResponseWriter, r *http.Request, as *ctxAssin) e
 		err = s.c.listar(ctx, bBaldes, "", "", func(m *Meta) (string, bool) {
 			var b Balde
 			if json.Unmarshal(m.Dados, &b) == nil {
-				l = append(l, infoBalde{m.K, b.Publico, b.Criado})
+				l = append(l, infoBalde{m.K, b.Publico, b.Criado, b.Porao})
 			}
 			return "", false
 		})
 		res = l
 	case "estado":
 		res = s.c.estados(ctx)
+	case "balde-porao":
+		if p.Dias != nil && *p.Dias != poraoSempre && !(*p.Dias >= 0 && *p.Dias <= 36500) {
+			return eArgumento
+		}
+		if p.Dias != nil && *p.Dias != 0 && s.c.arm.p.dir == "" {
+			return &Erro{"InvalidRequest", "Este servidor não tem um segundo disco configurado para o porão. Rode ./instalar.sh para escolher um.", 400}
+		}
+		err = s.mudarBalde(ctx, p.Nome, func(b *Balde) { b.Porao = p.Dias }, nil, 0)
+	case "porao-info":
+		res = infoPorao{Tem: s.c.arm.p.dir != "", Padrao: s.cfg.PoraoDias}
+	case "porao-agora":
+		if s.c.arm.p.dir == "" {
+			return &Erro{"InvalidRequest", "Este servidor não tem porão.", 400}
+		}
+		var x infoPorao
+		x.Movidos, x.Bytes, err = s.descerParados(context.WithoutCancel(ctx))
+		res = x
+	case "porao-esvaziar":
+		err = s.esvaziarPorao(context.WithoutCancel(ctx))
 	default:
 		return ePedido
 	}
@@ -324,12 +380,16 @@ func enderecoLocal() string {
 
 func chamar(p pedidoAdmin, res any) error {
 	b, _ := json.Marshal(p)
+	prazo := 60 * time.Second
+	if strings.HasPrefix(p.Acao, "porao-") {
+		prazo = 0 // pode mover muitos arquivos
+	}
 	r, err := http.NewRequest("POST", enderecoLocal()+"/_paiol/admin", bytes.NewReader(b))
 	if err != nil {
 		return err
 	}
 	assinarPedido(r, b, amb("PAIOL_ACESSO", ""), amb("PAIOL_SEGREDO", ""), "us-east-1")
-	resp, err := (&http.Client{Timeout: 60 * time.Second}).Do(r)
+	resp, err := (&http.Client{Timeout: prazo}).Do(r)
 	if err != nil {
 		return fmt.Errorf("não consegui falar com o Paiol: %w", err)
 	}
@@ -348,6 +408,20 @@ func chamar(p pedidoAdmin, res any) error {
 	return json.Unmarshal(corpo, res)
 }
 
+func textoDias(d *float64, padrao float64) string {
+	sufixo := ""
+	if d == nil {
+		d, sufixo = &padrao, " (padrão)"
+	}
+	if *d == poraoSempre {
+		return "sempre no porão"
+	}
+	if *d <= 0 {
+		return "desligado" + sufixo
+	}
+	return "após " + strconv.FormatFloat(*d, 'f', -1, 64) + " dias sem uso" + sufixo
+}
+
 const ajuda = `Paiol - armazenamento de arquivos compatível com S3
 
   paiol servir                          inicia o servidor
@@ -359,6 +433,15 @@ const ajuda = `Paiol - armazenamento de arquivos compatível com S3
   paiol balde publico NOME              qualquer um com o link pode ler
   paiol balde privado NOME
   paiol balde remover NOME              só se estiver vazio
+
+  Porão (segundo disco para arquivos parados; vem desligado):
+  paiol porao                           mostra a situação
+  paiol balde porao NOME 90             desce o que passar 90 dias sem uso
+  paiol balde porao NOME sempre         o balde mora no disco lento: tudo desce e não volta
+  paiol balde porao NOME desligado      nunca desce
+  paiol balde porao NOME padrao         segue o padrão da instalação
+  paiol porao agora                     faz a descida já, sem esperar a madrugada
+  paiol porao esvaziar                  traz tudo de volta ao disco rápido
 
   paiol chave criar --nome APP --baldes fotos,site-* --nivel leitura|escrita
   paiol chave listar
@@ -420,6 +503,60 @@ func comando(args []string) error {
 			}
 			fmt.Fprintf(tab, "%s\t%s\t%s\n", b.Nome, a, time.UnixMilli(b.Criado).Format("02/01/2006"))
 		}
+	case "balde porao":
+		if arg(3) == "" {
+			return errors.New("uso: paiol balde porao NOME DIAS|sempre|desligado|padrao")
+		}
+		var dias *float64
+		if arg(3) != "padrao" {
+			d := 0.0
+			if arg(3) == "sempre" {
+				d = poraoSempre
+			} else if arg(3) != "desligado" {
+				var err error
+				if d, err = lerDias(arg(3)); err != nil || d == 0 {
+					return errors.New("informe os dias (ex.: 90), sempre, desligado ou padrao")
+				}
+			}
+			dias = &d
+		}
+		if err := chamar(pedidoAdmin{Acao: "balde-porao", Nome: arg(2), Dias: dias}, nil); err != nil {
+			return err
+		}
+		fmt.Println("Pronto. Vale a partir da próxima madrugada; para mover já: paiol porao agora")
+	case "porao ":
+		var x infoPorao
+		var es []Estado
+		var bs []infoBalde
+		if err := errors.Join(chamar(pedidoAdmin{Acao: "porao-info"}, &x), chamar(pedidoAdmin{Acao: "estado"}, &es), chamar(pedidoAdmin{Acao: "balde-listar"}, &bs)); err != nil {
+			return err
+		}
+		if !x.Tem {
+			fmt.Println("Este servidor não tem um segundo disco configurado para o porão. Rode ./instalar.sh para escolher um.")
+			return nil
+		}
+		fmt.Println("Padrão da instalação:", textoDias(&x.Padrao, 0))
+		fmt.Fprintln(tab, "\nSERVIDOR\tNO PORÃO\tOCUPA\tLIVRE NO DISCO")
+		for _, e := range es {
+			if e.PoraoTotal > 0 {
+				fmt.Fprintf(tab, "%s\t%d arquivos\t%.1f GB\t%.1f GB\n", e.Servidor, e.Frios, float64(e.FriosTam)/1e9, float64(e.PoraoLivre)/1e9)
+			}
+		}
+		fmt.Fprintln(tab, "\nBALDE\tDESCE AO PORÃO")
+		for _, b := range bs {
+			fmt.Fprintf(tab, "%s\t%s\n", b.Nome, textoDias(b.Porao, x.Padrao))
+		}
+	case "porao agora":
+		var x infoPorao
+		if err := chamar(pedidoAdmin{Acao: "porao-agora"}, &x); err != nil {
+			return err
+		}
+		fmt.Printf("%d arquivos desceram (%.1f MB).\n", x.Movidos, float64(x.Bytes)/1e6)
+	case "porao esvaziar":
+		if err := chamar(pedidoAdmin{Acao: "porao-esvaziar"}, nil); err != nil {
+			return err
+		}
+		fmt.Println("Pronto. A descida fica parada até o próximo reinício. Para retirar o disco, tire PAIOL_PORAO e PAIOL_PORAO_DIAS da configuração e reinicie.")
 	case "balde criar", "balde publico", "balde privado", "balde remover":
 		if arg(2) == "" {
 			return errors.New("informe o nome do balde")

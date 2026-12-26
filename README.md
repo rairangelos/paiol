@@ -2,20 +2,17 @@
 
 Armazenamento de arquivos para o seu próprio servidor, compatível com a API do Amazon S3. Funciona com os programas e bibliotecas que já falam S3: basta trocar o endereço. Paiol é o depósito onde se guarda a colheita.
 
-> **Versão 0.1.** Passa nos testes deste repositório, mas ainda não tem histórico de uso real. Mantenha um backup separado.
+> **Versão 0.2.** Passa nos testes deste repositório, mas ainda não tem histórico de uso real. Mantenha um backup separado.
 
 ## Instalar em um servidor
 
-Você precisa de Docker e de um domínio apontando para o servidor, com as portas 80 e 443 abertas.
+Você precisa de Docker e, para acesso pela internet, de um domínio apontando para o servidor com as portas 80 e 443 abertas.
 
 ```sh
-docker build -t paiol .
-docker run --rm paiol gerar-config > .env
-echo "DOMINIO=arquivos.exemplo.com.br" >> .env
-chmod 600 .env
-docker compose up -d
-docker compose exec paiol /paiol estado
+sudo ./instalar.sh
 ```
+
+O instalador mostra os discos do servidor (SSD ou HD), pergunta onde guardar os arquivos, se você quer o [Porão](#porão-arquivos-parados-em-um-disco-mais-barato) e qual é o domínio. Ele nunca formata nem apaga disco. Rode de novo quando quiser mudar uma escolha: senhas e dados são mantidos.
 
 **Guarde uma cópia do `.env` fora do servidor.** Sem a `PAIOL_CHAVE_MESTRA`, ninguém recupera os arquivos.
 
@@ -66,6 +63,34 @@ aws --endpoint-url https://arquivos.exemplo.com.br s3 cp gato.jpg s3://fotos/
 
 `paiol ajuda` lista os outros comandos, como remover chaves e tornar um balde público.
 
+## Porão: arquivos parados em um disco mais barato
+
+Opcional e desligado de fábrica. Precisa de um segundo disco, de preferência um HD.
+
+```sh
+docker compose exec paiol /paiol balde porao fotos 90        # desce após 90 dias sem ser baixado
+docker compose exec paiol /paiol balde porao backups sempre  # o balde inteiro mora no HD
+docker compose exec paiol /paiol balde porao fotos desligado # para de descer
+docker compose exec paiol /paiol porao                       # situação
+```
+
+O que muda para quem usa o balde:
+
+- **Endereço, nome, listagem e links:** nada. O balde não fica bloqueado nem fora do ar em nenhum momento da mudança.
+- **Baixar algo que está no HD:** funciona na hora, na velocidade do HD. Quando o download termina, o arquivo volta para o SSD (menos em baldes `sempre`).
+- **Durante a mudança:** ela roda de madrugada (3h), copia aos poucos e recua quando há gente usando. O original só é apagado depois que a cópia é relida e conferida.
+- **Enviar:** o arquivo novo sempre chega ao SSD, e desce depois.
+
+Bom saber:
+
+- Só baixar ou copiar conta como uso; listar e consultar, não. A contagem começa na instalação da versão 0.2.
+- Arquivos com menos de 128 KB ficam no SSD: ocupam pouco e são os que mais sofrem no HD.
+- Um backup que baixa tudo conta como uso e traz os arquivos de volta. Prefira ferramentas que só copiam o que mudou.
+- Desligar a opção não traz de volta o que já desceu: volta quando for baixado, ou tudo de uma vez com `porao esvaziar`.
+- Se o SSD encher, os envios novos vão direto para o HD em vez de falhar.
+- Se o HD não estiver montado, o Paiol se recusa a iniciar, para não parecer que os arquivos sumiram.
+- Em cluster, cada servidor cuida dos próprios discos e conta só os downloads que ele mesmo entregou.
+
 ## Crescer para vários servidores
 
 Com 3 ou mais servidores, cada arquivo fica em 3 deles. Um pode cair sem parar leituras nem gravações, e ao voltar recebe sozinho o que perdeu.
@@ -109,7 +134,7 @@ Replicação não é backup: um arquivo apagado some de todas as cópias. Copie 
 
 ## O que não tem
 
-Versionamento, regras de expiração, trava de objetos, etiquetas, políticas em JSON, ACL por arquivo, KMS, envio por formulário HTML e painel web. Pedidos desses recursos recebem erro claro (`NotImplemented`), em vez de serem ignorados. Gravação condicional (`If-None-Match`) funciona só com um servidor.
+Versionamento, regras de expiração (e a API de Lifecycle do S3; o Porão é configurado pela linha de comando), trava de objetos, etiquetas, políticas em JSON, ACL por arquivo, KMS, envio por formulário HTML e painel web. Pedidos desses recursos recebem erro claro (`NotImplemented`), em vez de serem ignorados. Gravação condicional (`If-None-Match`) funciona só com um servidor.
 
 ## Configuração
 
@@ -128,6 +153,10 @@ Versionamento, regras de expiração, trava de objetos, etiquetas, políticas em
 | `PAIOL_COPIAS` | até 3 | cópias de cada arquivo |
 | `PAIOL_PORTA_INTERNA` | `:9001` | porta entre servidores |
 | `PAIOL_ADMIN_REMOTO` | | `sim` permite usar os comandos de administração de outra máquina |
+| `PAIOL_PORAO` | | pasta do segundo disco |
+| `PAIOL_PORAO_DIAS` | `0` | dias sem uso para descer, em todos os baldes; 0 é desligado |
+| `PAIOL_PORAO_HORA` | `3` | hora da descida, no fuso de `TZ` |
+| `PAIOL_PORAO_MIN_KB` | `128` | arquivos menores não descem |
 | `PAIOL_REPARO_SEGUNDOS` | `600` | intervalo do reparo |
 
 Qualquer uma aceita o sufixo `_ARQUIVO` para ler o valor de um arquivo (segredos do Docker).
@@ -138,6 +167,8 @@ Qualquer uma aceita o sufixo `_ARQUIVO` para ler o valor de um arquivo (segredos
 go test ./... && go build -o paiol .
 pip install boto3 && python3 testes/testar.py ./paiol   # funcionamento
 python3 testes/invadir.py ./paiol                       # ataques
+sudo python3 testes/porao.py ./paiol                    # Porão, com dois discos
+sudo python3 testes/carga.py ./paiol                    # mede o impacto nos usuários
 ```
 
-`s3.go` traz a API; `auth.go`, as assinaturas; `cluster.go`, a replicação; `armazem.go`, o disco; `cripto.go`, a cifra. Dependências em `terceiros/`: [bbolt](https://github.com/etcd-io/bbolt) (MIT) e golang.org/x/sys (BSD).
+`s3.go` traz a API; `auth.go`, as assinaturas; `cluster.go`, a replicação; `armazem.go`, o disco; `porao.go`, o Porão; `cripto.go`, a cifra. Dependências em `terceiros/`: [bbolt](https://github.com/etcd-io/bbolt) (MIT) e golang.org/x/sys (BSD).

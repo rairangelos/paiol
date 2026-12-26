@@ -1,11 +1,14 @@
-# Um servidor, com HTTPS automático (Caddy + Let's Encrypt).
+# Um servidor. O ./instalar.sh cria o .env que este arquivo usa.
+# O Caddy (HTTPS automático) só sobe com COMPOSE_PROFILES=https no .env.
 services:
   paiol:
     build: .
     image: paiol
     restart: unless-stopped
     env_file: .env
-    volumes: ["dados:/dados"]
+    volumes:
+      - "${PAIOL_PASTA_DADOS:-dados}:/dados"   # disco rápido
+      - "${PAIOL_PASTA_PORAO:-porao}:/porao"   # segundo disco; só é usado se PAIOL_PORAO=/porao
     ports: ["127.0.0.1:9000:9000"]   # só a própria máquina; o público entra pelo Caddy
     read_only: true
     cap_drop: [ALL]
@@ -16,8 +19,9 @@ services:
 
   caddy:
     image: caddy:2-alpine
+    profiles: [https]
     restart: unless-stopped
-    command: caddy reverse-proxy --from ${DOMINIO:?coloque DOMINIO no arquivo .env} --to paiol:9000
+    command: caddy reverse-proxy --from ${DOMINIO:-localhost} --to paiol:9000
     ports: ["80:80", "443:443"]
     volumes: ["caddy:/data"]
     depends_on: [paiol]
@@ -25,4 +29,5 @@ services:
 
 volumes:
   dados:
+  porao:
   caddy:
