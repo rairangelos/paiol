@@ -1,0 +1,1186 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/md5"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type No struct {
+	url     string
+	local   bool
+	foraAte atomic.Int64
+}
+
+// Cluster distribui e replica os objetos. Com um servidor só, tudo é local.
+type Cluster struct {
+	nos     []*No
+	eu      *No
+	copias  int
+	arm     *Armazem
+	kek     []byte
+	segredo []byte
+	http    *http.Client
+	travas  [256]sync.Mutex
+	reparo  chan struct{}
+	// sinais para a tela de estado
+	corrompidos atomic.Int64
+	ultReparo   atomic.Int64
+}
+
+var errQuorum = errors.New("servidores insuficientes no ar para garantir a operação")
+
+// Uma exclusão precisa ser lembrada por este tempo, para que um servidor que
+// ficou fora do ar não ressuscite o arquivo ao voltar.
+const vidaExclusao = 10 * 24 * time.Hour
+
+func novoCluster(urls []string, eu string, copias int, arm *Armazem, mestra []byte) *Cluster {
+	c := &Cluster{copias: copias, arm: arm, kek: derivar(mestra, "dados"), segredo: derivar(mestra, "interno"), reparo: make(chan struct{}, 1)}
+	for _, u := range urls {
+		n := &No{url: u, local: u == eu}
+		if n.local {
+			c.eu = n
+		}
+		c.nos = append(c.nos, n)
+	}
+	c.http = &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: &http.Transport{
+			DialContext:           (&net.Dialer{Timeout: 3 * time.Second, KeepAlive: 15 * time.Second}).DialContext,
+			TLSHandshakeTimeout:   5 * time.Second,
+			ResponseHeaderTimeout: 60 * time.Second,
+			MaxIdleConnsPerHost:   64,
+			IdleConnTimeout:       90 * time.Second,
+			DisableCompression:    true,
+		}}
+	return c
+}
+
+func (c *Cluster) unico() bool  { return len(c.nos) == 1 }
+func (c *Cluster) escrita() int { return c.copias/2 + 1 }
+func (c *Cluster) leitura() int { return c.copias - c.escrita() + 1 }
+
+// ordem devolve todos os nós do mais ao menos indicado para guardar o item
+// (rendezvous hashing). Os primeiros "copias" são os donos. Ao entrar um
+// servidor novo, só a parte que cabe a ele muda de lugar.
+func (c *Cluster) ordem(b, k string) []*No {
+	if c.unico() {
+		return c.nos
+	}
+	type p struct {
+		n *No
+		h [32]byte
+	}
+	ps := make([]p, len(c.nos))
+	for i, n := range c.nos {
+		ps[i] = p{n, sha256.Sum256([]byte(n.url + "\x00" + b + "\x00" + k))}
+	}
+	sort.Slice(ps, func(i, j int) bool { return bytes.Compare(ps[i].h[:], ps[j].h[:]) > 0 })
+	r := make([]*No, len(ps))
+	for i := range ps {
+		r[i] = ps[i].n
+	}
+	return r
+}
+
+func (c *Cluster) donos(b, k string) []*No { return c.ordem(b, k)[:c.copias] }
+
+// ---------- conversa entre servidores ----------
+
+type erroRemoto struct {
+	status int
+	msg    string
+}
+
+func (e *erroRemoto) Error() string { return fmt.Sprintf("servidor respondeu %d: %s", e.status, e.msg) }
+
+func (c *Cluster) assinar(metodo, uri, ts, sha string) string {
+	return hex.EncodeToString(hmac256(c.segredo, metodo+"\n"+uri+"\n"+ts+"\n"+sha))
+}
+
+func (c *Cluster) pedir(ctx context.Context, n *No, metodo, caminho string, q url.Values, corpo io.Reader, shaCorpo string) (*http.Response, error) {
+	if time.Now().UnixNano() < n.foraAte.Load() {
+		return nil, errors.New("servidor fora do ar: " + n.url)
+	}
+	uri := caminho
+	if len(q) > 0 {
+		uri += "?" + q.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, metodo, n.url+uri, corpo)
+	if err != nil {
+		return nil, err
+	}
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	req.Header.Set("X-Paiol-Hora", ts)
+	req.Header.Set("X-Paiol-Corpo", shaCorpo)
+	req.Header.Set("X-Paiol-Assinatura", c.assinar(metodo, uri, ts, shaCorpo))
+	resp, err := c.http.Do(req)
+	if err != nil {
+		var oe *net.OpError
+		if errors.As(err, &oe) && oe.Op == "dial" {
+			n.foraAte.Store(time.Now().Add(3 * time.Second).UnixNano())
+		}
+		return nil, err
+	}
+	if resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		resp.Body.Close()
+		switch resp.StatusCode {
+		case 404:
+			return nil, errNaoExiste
+		case 507:
+			return nil, errSemEspaco
+		}
+		return nil, &erroRemoto{resp.StatusCode, strings.TrimSpace(string(b))}
+	}
+	return resp, nil
+}
+
+func (c *Cluster) pedirJSON(ctx context.Context, n *No, metodo, caminho string, q url.Values, envia, recebe any) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var corpo io.Reader
+	sha := sha256hex(nil)
+	if envia != nil {
+		b, err := json.Marshal(envia)
+		if err != nil {
+			return err
+		}
+		corpo, sha = bytes.NewReader(b), sha256hex(b)
+	}
+	resp, err := c.pedir(ctx, n, metodo, caminho, q, corpo, sha)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if recebe == nil {
+		io.Copy(io.Discard, resp.Body)
+		return nil
+	}
+	return json.NewDecoder(resp.Body).Decode(recebe)
+}
+
+func (c *Cluster) noMeta(ctx context.Context, n *No, b, k string) (*Meta, error) {
+	if n.local {
+		return c.arm.meta(b, k)
+	}
+	m := &Meta{}
+	err := c.pedirJSON(ctx, n, "GET", "/i/meta", url.Values{"b": {b}, "k": {k}}, nil, m)
+	if errors.Is(err, errNaoExiste) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func (c *Cluster) noConfirmar(ctx context.Context, n *No, m *Meta) error {
+	if n.local {
+		return c.arm.confirmar(m)
+	}
+	return c.pedirJSON(ctx, n, "POST", "/i/confirmar", nil, m, nil)
+}
+
+type respBlob struct {
+	Sha string `json:"sha"`
+	Tam int64  `json:"tam"`
+}
+
+func (c *Cluster) noGravarBlob(ctx context.Context, n *No, id string, r io.Reader, sha string) (string, int64, error) {
+	if n.local {
+		return c.arm.gravarBlob(id, r, sha)
+	}
+	resp, err := c.pedir(ctx, n, "PUT", "/i/blob/"+id, url.Values{"sha": {sha}}, struct{ io.Reader }{r}, "-")
+	if err != nil {
+		return "", 0, err
+	}
+	defer resp.Body.Close()
+	var x respBlob
+	err = json.NewDecoder(resp.Body).Decode(&x)
+	return x.Sha, x.Tam, err
+}
+
+// leitorVigiado cancela a leitura se o outro lado parar de mandar dados.
+type leitorVigiado struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+	t      *time.Timer
+}
+
+func (l *leitorVigiado) Read(p []byte) (int, error) {
+	l.t.Reset(15 * time.Second)
+	n, err := l.ReadCloser.Read(p)
+	l.t.Stop() // quem consome devagar não é culpa do servidor de origem
+	return n, err
+}
+func (l *leitorVigiado) Close() error { l.t.Stop(); l.cancel(); return l.ReadCloser.Close() }
+
+func (c *Cluster) noLerBlob(ctx context.Context, n *No, id string, de int64) (io.ReadCloser, error) {
+	if n.local {
+		return c.arm.abrirBlob(id, de)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	t := time.AfterFunc(15*time.Second, cancel)
+	resp, err := c.pedir(ctx, n, "GET", "/i/blob/"+id, url.Values{"de": {strconv.FormatInt(de, 10)}}, nil, sha256hex(nil))
+	if err != nil {
+		t.Stop()
+		cancel()
+		return nil, err
+	}
+	t.Stop()
+	return &leitorVigiado{resp.Body, cancel, t}, nil
+}
+
+type respLista struct {
+	R   []*Meta `json:"r"`
+	Fim bool    `json:"fim"`
+}
+
+func (c *Cluster) noListar(ctx context.Context, n *No, b, prefixo, desde string, lim int) (respLista, error) {
+	var x respLista
+	var err error
+	if n.local {
+		x.R, x.Fim, err = c.arm.listar(b, prefixo, desde, lim)
+		return x, err
+	}
+	err = c.pedirJSON(ctx, n, "GET", "/i/listar", url.Values{"b": {b}, "p": {prefixo}, "d": {desde}, "n": {strconv.Itoa(lim)}}, nil, &x)
+	return x, err
+}
+
+func (c *Cluster) manipuladorInterno() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ts, sha := r.Header.Get("X-Paiol-Hora"), r.Header.Get("X-Paiol-Corpo")
+		seg, _ := strconv.ParseInt(ts, 10, 64)
+		if !hmac.Equal([]byte(r.Header.Get("X-Paiol-Assinatura")), []byte(c.assinar(r.Method, r.RequestURI, ts, sha))) {
+			http.Error(w, "assinatura inválida", 403)
+			return
+		}
+		if d := time.Since(time.Unix(seg, 0)); d > 5*time.Minute || d < -5*time.Minute {
+			http.Error(w, "relógios dessincronizados", 403)
+			return
+		}
+		responder := func(v any, err error) {
+			switch {
+			case errors.Is(err, errNaoExiste):
+				http.Error(w, err.Error(), 404)
+			case errors.Is(err, errSemEspaco):
+				http.Error(w, err.Error(), 507)
+			case err != nil:
+				http.Error(w, err.Error(), 500)
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(v)
+			}
+		}
+		q := r.URL.Query()
+		lerCorpo := func(v any) error {
+			b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
+			if err != nil {
+				return err
+			}
+			if sha256hex(b) != sha {
+				return errors.New("corpo adulterado")
+			}
+			return json.Unmarshal(b, v)
+		}
+		id, ehBlob := strings.CutPrefix(r.URL.Path, "/i/blob/")
+		switch {
+		case ehBlob && r.Method == "PUT":
+			s, t, err := c.arm.gravarBlob(id, &corpoComPrazo{r: r.Body, rc: http.NewResponseController(w)}, q.Get("sha"))
+			responder(respBlob{s, t}, err)
+		case ehBlob && r.Method == "GET":
+			de, _ := strconv.ParseInt(q.Get("de"), 10, 64)
+			f, err := c.arm.abrirBlob(id, max(de, 0))
+			if err != nil {
+				responder(nil, err)
+				return
+			}
+			defer f.Close()
+			io.CopyBuffer(&saidaComPrazo{w: w, rc: http.NewResponseController(w)}, struct{ io.Reader }{f}, make([]byte, 128<<10))
+		case r.URL.Path == "/i/meta":
+			m, err := c.arm.meta(q.Get("b"), q.Get("k"))
+			if err == nil && m == nil {
+				err = errNaoExiste
+			}
+			responder(m, err)
+		case r.URL.Path == "/i/listar":
+			lim, _ := strconv.Atoi(q.Get("n"))
+			ms, fim, err := c.arm.listar(q.Get("b"), q.Get("p"), q.Get("d"), min(max(lim, 1), 2000))
+			responder(respLista{ms, fim}, err)
+		case r.URL.Path == "/i/versoes" && r.Method == "POST":
+			var ks [][2]string
+			err := lerCorpo(&ks)
+			var vs []string
+			if err == nil {
+				vs, err = c.arm.versoes(ks)
+			}
+			responder(vs, err)
+		case r.URL.Path == "/i/confirmar" && r.Method == "POST":
+			m := &Meta{}
+			err := lerCorpo(m)
+			if err == nil {
+				err = c.arm.confirmar(m)
+			}
+			responder(true, err)
+		case r.URL.Path == "/i/estado":
+			responder(c.estadoLocal(), nil)
+		default:
+			http.Error(w, "não existe", 404)
+		}
+	})
+}
+
+// ---------- operações ----------
+
+type resMeta struct {
+	m   *Meta
+	err error
+}
+
+func maisNovo(a, b *Meta) *Meta {
+	if a == nil || (b != nil && b.V > a.V) {
+		return b
+	}
+	return a
+}
+
+// registro lê o registro mais novo, mesmo que seja uma exclusão.
+func (c *Cluster) registro(ctx context.Context, b, k string) (*Meta, error) {
+	if c.unico() {
+		return c.arm.meta(b, k)
+	}
+	ordem := c.ordem(b, k)
+	consultar := func(nos []*No, precisa int) (*Meta, int) {
+		ch := make(chan resMeta, len(nos))
+		for _, n := range nos {
+			go func() {
+				m, err := c.noMeta(ctx, n, b, k)
+				ch <- resMeta{m, err}
+			}()
+		}
+		var melhor *Meta
+		ok := 0
+		for range nos {
+			r := <-ch
+			if r.err != nil {
+				continue
+			}
+			ok++
+			melhor = maisNovo(melhor, r.m)
+			if ok >= precisa {
+				break
+			}
+		}
+		return melhor, ok
+	}
+	m, ok := consultar(ordem[:c.copias], c.leitura())
+	if ok < c.leitura() {
+		return nil, errQuorum
+	}
+	// Logo após incluir um servidor, o item pode ainda estar só no dono antigo.
+	if m == nil && len(ordem) > c.copias {
+		resto := ordem[c.copias:]
+		m, _ = consultar(resto, len(resto))
+	}
+	return m, nil
+}
+
+// ler devolve o registro vigente ou errNaoExiste.
+func (c *Cluster) ler(ctx context.Context, b, k string) (*Meta, error) {
+	m, err := c.registro(ctx, b, k)
+	if err != nil {
+		return nil, err
+	}
+	if m == nil || m.Del {
+		return nil, errNaoExiste
+	}
+	return m, nil
+}
+
+func proximaVersao(ant *Meta) string {
+	agora := time.Now().UnixNano()
+	if ant != nil {
+		if v, err := strconv.ParseInt(strings.SplitN(ant.V, "-", 2)[0], 10, 64); err == nil && v >= agora {
+			agora = v + 1
+		}
+	}
+	return fmt.Sprintf("%020d-%s", agora, hexAleatorio(4))
+}
+
+func (c *Cluster) trava(b, k string) *sync.Mutex {
+	h := fnv.New32a()
+	h.Write([]byte(b + "\x00" + k))
+	return &c.travas[h.Sum32()%256]
+}
+
+// publicar grava o registro na maioria dos donos dados.
+func (c *Cluster) publicar(ctx context.Context, m *Meta, nos []*No, cond func(*Meta) error) error {
+	ctx = context.WithoutCancel(ctx) // cliente que desiste não deixa gravação pela metade
+	if c.unico() {
+		t := c.trava(m.B, m.K)
+		t.Lock()
+		defer t.Unlock()
+	}
+	ant, err := c.registro(ctx, m.B, m.K)
+	if err != nil {
+		return err
+	}
+	if cond != nil {
+		vig := ant
+		if vig != nil && vig.Del {
+			vig = nil
+		}
+		if err := cond(vig); err != nil {
+			return err
+		}
+	}
+	m.V = proximaVersao(ant)
+	ch := make(chan error, len(nos))
+	for _, n := range nos {
+		go func() { ch <- c.noConfirmar(ctx, n, m) }()
+	}
+	ok, falhas := 0, c.copias-len(nos)
+	var ult error
+	for range nos {
+		if err := <-ch; err != nil {
+			falhas++
+			ult = err
+		} else {
+			ok++
+		}
+	}
+	if falhas > 0 {
+		c.pedirReparo()
+	}
+	if ok < c.escrita() {
+		if c.unico() && ult != nil {
+			return ult
+		}
+		return errQuorum
+	}
+	return nil
+}
+
+// gravarRegistro grava um item sem conteúdo (balde, chave, envio...).
+func (c *Cluster) gravarRegistro(ctx context.Context, b, k string, dados any, cond func(*Meta) error) error {
+	d, err := json.Marshal(dados)
+	if err != nil {
+		return err
+	}
+	return c.publicar(ctx, &Meta{B: b, K: k, Dados: d, Mod: time.Now().UnixMilli()}, c.donos(b, k), cond)
+}
+
+func (c *Cluster) apagar(ctx context.Context, b, k string) error {
+	if _, err := c.ler(ctx, b, k); errors.Is(err, errNaoExiste) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	return c.publicar(ctx, &Meta{B: b, K: k, Del: true, Mod: time.Now().UnixMilli()}, c.donos(b, k), nil)
+}
+
+type destino struct {
+	n    *No
+	ch   chan []byte
+	pr   *io.PipeReader
+	pw   *io.PipeWriter
+	fim  chan struct{}
+	sha  string
+	err  error
+	fora bool
+}
+
+// gravar cifra e envia o conteúdo aos donos ao mesmo tempo, em fluxo (sem
+// guardar o arquivo na memória). Nada fica visível se faltar um byte, se
+// alguma conferência falhar ou se a maioria dos donos não confirmar.
+func (c *Cluster) gravar(ctx context.Context, m *Meta, src io.Reader, tam int64, cond func(*Meta) error) error {
+	h := md5.New()
+	m.Tam = tam
+	if m.Mod == 0 {
+		m.Mod = time.Now().UnixMilli()
+	}
+	donos := c.donos(m.B, m.K)
+	fechar := func() {
+		if m.ETag == "" {
+			m.ETag = hex.EncodeToString(h.Sum(nil))
+		}
+	}
+	conferirFim := func() error {
+		var x [1]byte
+		for {
+			n, err := src.Read(x[:])
+			if n > 0 {
+				return errTamanho
+			}
+			if err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if tam == 0 {
+		if err := conferirFim(); err != nil {
+			return err
+		}
+		fechar()
+		return c.publicar(ctx, m, donos, cond)
+	}
+	m.Blob = hexAleatorio(16)
+	chave := aleatorio(32)
+	m.Chave = embrulhar(c.kek, chave, m.B+"\x00"+m.K)
+	gcm := novoGCM(chave)
+
+	ctxB, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var ds []*destino
+	for _, n := range donos {
+		d := &destino{n: n, ch: make(chan []byte, 16), fim: make(chan struct{})}
+		d.pr, d.pw = io.Pipe()
+		ds = append(ds, d)
+		go func() {
+			defer close(d.fim)
+			d.sha, _, d.err = c.noGravarBlob(ctxB, n, m.Blob, d.pr, "")
+			if d.err != nil {
+				d.pr.CloseWithError(d.err)
+			} else {
+				d.pr.Close()
+			}
+		}()
+		go func() {
+			for b := range d.ch {
+				if _, err := d.pw.Write(b); err != nil {
+					for range d.ch {
+					}
+					return
+				}
+			}
+			d.pw.Close() // só chega aqui com o envio completo; no erro, CloseWithError vem antes
+		}()
+	}
+	abortar := func(err error) error {
+		for _, d := range ds {
+			d.pw.CloseWithError(errors.New("envio cancelado"))
+			if !d.fora {
+				close(d.ch)
+			}
+		}
+		cancel()
+		return err
+	}
+	sha := sha256.New()
+	total := numBlocos(tam)
+	resta := tam
+	buf := make([]byte, tamBloco)
+	for i := int64(0); i < total; i++ {
+		p := buf[:min(resta, tamBloco)]
+		if _, err := io.ReadFull(src, p); err != nil {
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				err = errTamanho
+			}
+			return abortar(err)
+		}
+		resta -= int64(len(p))
+		h.Write(p)
+		cif := gcm.Seal(make([]byte, 0, len(p)+tamTag), nonceBloco(i, i == total-1), p, nil)
+		sha.Write(cif)
+		vivos := 0
+		var ult error
+		for _, d := range ds {
+			if d.fora {
+				continue
+			}
+			select {
+			case <-d.fim:
+				d.fora, ult = true, d.err
+				close(d.ch)
+				continue
+			case d.ch <- cif:
+				vivos++
+				continue
+			default:
+			}
+			t := time.NewTimer(20 * time.Second)
+			select {
+			case d.ch <- cif:
+				vivos++
+			case <-d.fim:
+				d.fora, ult = true, d.err
+				close(d.ch)
+			case <-t.C:
+				d.fora, d.err = true, errors.New("servidor lento demais")
+				d.pw.CloseWithError(d.err)
+				close(d.ch)
+			}
+			t.Stop()
+		}
+		if vivos < c.escrita() {
+			if !errors.Is(ult, errSemEspaco) {
+				if ult != nil {
+					slog.Warn("gravação sem servidores suficientes", "erro", ult)
+				}
+				ult = errQuorum
+			}
+			return abortar(ult)
+		}
+	}
+	if err := conferirFim(); err != nil {
+		return abortar(err)
+	}
+	fechar()
+	m.Sha = hex.EncodeToString(sha.Sum(nil))
+	for _, d := range ds {
+		if !d.fora {
+			close(d.ch)
+		}
+	}
+	var bons []*No
+	var ult error
+	for _, d := range ds {
+		if d.fora {
+			continue
+		}
+		<-d.fim
+		if d.err == nil && d.sha == m.Sha {
+			bons = append(bons, d.n)
+		} else {
+			ult = d.err
+			if ult == nil {
+				ult = errCorrompido
+			}
+			slog.Warn("cópia não gravada", "servidor", d.n.url, "erro", ult)
+		}
+	}
+	if len(bons) < c.escrita() {
+		if errors.Is(ult, errSemEspaco) || c.unico() {
+			return ult
+		}
+		return errQuorum
+	}
+	return c.publicar(ctx, m, bons, cond)
+}
+
+// leitor decifra um trecho do objeto. Se uma cópia falhar ou estiver
+// corrompida no meio da leitura, continua do mesmo ponto em outro servidor.
+type leitor struct {
+	c   *Cluster
+	ctx context.Context
+	m   *Meta
+	gcm interface {
+		Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error)
+	}
+	fontes []*No
+	atual  io.ReadCloser
+	bloco  int64
+	pular  int
+	resta  int64
+	buf    []byte
+	pronto []byte
+}
+
+func (c *Cluster) abrir(ctx context.Context, m *Meta, de, tam int64) (*leitor, error) {
+	l := &leitor{c: c, ctx: ctx, m: m, bloco: de / tamBloco, pular: int(de % tamBloco), resta: tam}
+	if tam == 0 || m.Blob == "" {
+		l.resta = 0
+		return l, nil
+	}
+	ch, err := desembrulhar(c.kek, m.Chave, m.B+"\x00"+m.K)
+	if err != nil {
+		return nil, err
+	}
+	l.gcm = novoGCM(ch)
+	l.buf = make([]byte, tamBlocoCif)
+	for _, n := range c.ordem(m.B, m.K) {
+		if n.local {
+			l.fontes = append([]*No{n}, l.fontes...)
+		} else {
+			l.fontes = append(l.fontes, n)
+		}
+	}
+	// Lê o primeiro bloco já, para poder responder erro antes do cabeçalho.
+	if err := l.encher(); err != nil {
+		l.Close()
+		return nil, err
+	}
+	return l, nil
+}
+
+func (l *leitor) encher() error {
+	total := numBlocos(l.m.Tam)
+	tam := int64(tamBloco)
+	if l.bloco == total-1 {
+		tam = l.m.Tam - l.bloco*tamBloco
+	}
+	cif := l.buf[:tam+tamTag]
+	ausente := true
+	for len(l.fontes) > 0 {
+		n := l.fontes[0]
+		var err error
+		if l.atual == nil {
+			l.atual, err = l.c.noLerBlob(l.ctx, n, l.m.Blob, l.bloco*tamBlocoCif)
+		}
+		if err == nil {
+			ausente = false
+			_, err = io.ReadFull(l.atual, cif)
+		}
+		if err == nil {
+			p, e := l.gcm.Open(cif[:0], nonceBloco(l.bloco, l.bloco == total-1), cif, nil)
+			if e == nil {
+				l.bloco++
+				p = p[l.pular:]
+				l.pular = 0
+				if int64(len(p)) > l.resta {
+					p = p[:l.resta]
+				}
+				l.resta -= int64(len(p))
+				l.pronto = p
+				return nil
+			}
+			err = errCorrompido
+		}
+		if l.ctx.Err() != nil {
+			return l.ctx.Err()
+		}
+		if !errors.Is(err, errNaoExiste) {
+			slog.Warn("cópia com problema, tentando outra", "servidor", n.url, "balde", l.m.B, "erro", err)
+			if errors.Is(err, errCorrompido) || err == io.EOF || err == io.ErrUnexpectedEOF {
+				l.c.corrompidos.Add(1)
+				if n.local && !l.c.unico() {
+					go l.c.curar(context.WithoutCancel(l.ctx), l.m)
+				}
+			}
+		}
+		if l.atual != nil {
+			l.atual.Close()
+			l.atual = nil
+		}
+		l.fontes = l.fontes[1:]
+	}
+	if ausente {
+		return errSemBlob
+	}
+	return errCorrompido
+}
+
+func (l *leitor) Read(p []byte) (int, error) {
+	if len(l.pronto) == 0 {
+		if l.resta == 0 {
+			return 0, io.EOF
+		}
+		if err := l.encher(); err != nil {
+			return 0, err
+		}
+	}
+	n := copy(p, l.pronto)
+	l.pronto = l.pronto[n:]
+	return n, nil
+}
+
+func (l *leitor) Close() error {
+	if l.atual != nil {
+		l.atual.Close()
+		l.atual = nil
+	}
+	return nil
+}
+
+// listar junta as listas de todos os servidores e chama f em ordem, só para
+// itens vigentes. f devolve de onde continuar ("" = próximo item) e se deve parar.
+func (c *Cluster) listar(ctx context.Context, b, prefixo, desde string, f func(*Meta) (string, bool)) error {
+	const pag = 1000
+	for {
+		rs := make([]respLista, len(c.nos))
+		es := make([]error, len(c.nos))
+		var wg sync.WaitGroup
+		for i, n := range c.nos {
+			wg.Add(1)
+			go func() { defer wg.Done(); rs[i], es[i] = c.noListar(ctx, n, b, prefixo, desde, pag) }()
+		}
+		wg.Wait()
+		falhas := 0
+		junto := map[string]*Meta{}
+		limite, fim := "", true
+		for i := range rs {
+			if es[i] != nil {
+				falhas++
+				continue
+			}
+			for _, m := range rs[i].R {
+				junto[m.K] = maisNovo(junto[m.K], m)
+			}
+			if !rs[i].Fim {
+				u := rs[i].R[len(rs[i].R)-1].K
+				if fim || u < limite {
+					limite = u
+				}
+				fim = false
+			}
+		}
+		// Todo item está em ao menos "escrita" servidores: até escrita-1
+		// ausentes, a lista ainda é completa.
+		if falhas >= c.escrita() {
+			return errQuorum
+		}
+		ks := make([]string, 0, len(junto))
+		for k := range junto {
+			if fim || k <= limite {
+				ks = append(ks, k)
+			}
+		}
+		sort.Strings(ks)
+		prox := limite + "\x00"
+		for _, k := range ks {
+			if k < desde || junto[k].Del {
+				continue
+			}
+			pula, parar := f(junto[k])
+			if parar {
+				return nil
+			}
+			if pula != "" {
+				desde = pula
+			}
+		}
+		if fim {
+			return nil
+		}
+		desde = max(desde, prox)
+	}
+}
+
+// ---------- manutenção ----------
+
+func (c *Cluster) pedirReparo() {
+	select {
+	case c.reparo <- struct{}{}:
+	default:
+	}
+}
+
+type Estado struct {
+	Servidor    string `json:"servidor"`
+	NoAr        bool   `json:"no_ar"`
+	Livre       int64  `json:"livre"`
+	Total       int64  `json:"total"`
+	Corrompidos int64  `json:"leituras_corrompidas"`
+	Reparo      int64  `json:"ultimo_reparo"`
+	Hora        int64  `json:"hora"`
+	Config      string `json:"config"`
+	Erro        string `json:"erro,omitempty"`
+}
+
+func (c *Cluster) config() string {
+	var u []string
+	for _, n := range c.nos {
+		u = append(u, n.url)
+	}
+	sort.Strings(u)
+	return sha256hex([]byte(fmt.Sprint(u, c.copias)))[:12]
+}
+
+func (c *Cluster) estadoLocal() Estado {
+	l, t := c.arm.disco()
+	return Estado{Servidor: c.eu.url, NoAr: true, Livre: l, Total: t, Corrompidos: c.corrompidos.Load(), Reparo: c.ultReparo.Load(), Hora: time.Now().UnixMilli(), Config: c.config()}
+}
+
+func (c *Cluster) estados(ctx context.Context) []Estado {
+	r := make([]Estado, len(c.nos))
+	var wg sync.WaitGroup
+	for i, n := range c.nos {
+		if n.local {
+			r[i] = c.estadoLocal()
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			defer cancel()
+			if err := c.pedirJSON(ctx, n, "GET", "/i/estado", nil, nil, &r[i]); err != nil {
+				r[i] = Estado{Servidor: n.url, Erro: err.Error()}
+				return
+			}
+			r[i].NoAr = true
+			if d := time.Now().UnixMilli() - r[i].Hora; d > 5000 || d < -5000 {
+				r[i].Erro = "relógio diferente; ative o NTP"
+			}
+			if r[i].Config != c.config() {
+				r[i].Erro = "PAIOL_SERVIDORES ou PAIOL_COPIAS diferente deste servidor"
+			}
+		}()
+	}
+	wg.Wait()
+	return r
+}
+
+func (c *Cluster) saudavel(ctx context.Context) bool {
+	fora := 0
+	for _, e := range c.estados(ctx) {
+		if !e.NoAr {
+			fora++
+		}
+	}
+	return fora < c.escrita() && c.copias-fora >= c.escrita()
+}
+
+func (c *Cluster) enviarCopia(ctx context.Context, n *No, m *Meta) error {
+	if m.Blob != "" {
+		f, err := c.arm.abrirBlob(m.Blob, 0)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		if _, _, err := c.noGravarBlob(ctx, n, m.Blob, f, m.Sha); err != nil {
+			return err
+		}
+	}
+	return c.noConfirmar(ctx, n, m)
+}
+
+// reparar compara as cópias locais com os outros donos e envia o que falta.
+// Também muda arquivos de lugar quando a lista de servidores muda.
+func (c *Cluster) reparar(ctx context.Context) (enviados int, completo bool) {
+	completo = true
+	err := c.arm.percorrer(500, func(ms []*Meta) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		pedidos := map[*No][][2]string{}
+		donos := make([][]*No, len(ms))
+		for i, m := range ms {
+			donos[i] = c.donos(m.B, m.K)
+			for _, n := range donos[i] {
+				if !n.local {
+					pedidos[n] = append(pedidos[n], [2]string{m.B, m.K})
+				}
+			}
+		}
+		vers := map[*No]map[[2]string]string{}
+		for n, ks := range pedidos {
+			var vs []string
+			if err := c.pedirJSON(ctx, n, "POST", "/i/versoes", nil, ks, &vs); err != nil || len(vs) != len(ks) {
+				completo = false
+				continue
+			}
+			vers[n] = map[[2]string]string{}
+			for i, k := range ks {
+				vers[n][k] = vs[i]
+			}
+		}
+		for i, m := range ms {
+			velha := m.Del && time.Since(m.hora()) > vidaExclusao
+			todos, souDono := true, false
+			for _, n := range donos[i] {
+				if n.local {
+					souDono = true
+					continue
+				}
+				mapa, ok := vers[n]
+				if !ok {
+					todos = false
+					continue
+				}
+				v := mapa[[2]string{m.B, m.K}]
+				if v >= m.V || (v == "" && velha) {
+					continue
+				}
+				if err := c.enviarCopia(ctx, n, m); err != nil {
+					// O item pode ter mudado enquanto isso; a próxima rodada resolve.
+					todos, completo = false, false
+					if !errors.Is(err, errNaoExiste) {
+						slog.Warn("reparo falhou", "servidor", n.url, "erro", err)
+					}
+					continue
+				}
+				enviados++
+			}
+			if todos && (!souDono || velha) {
+				c.arm.descartar(m.B, m.K, m.V)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		slog.Warn("reparo interrompido", "erro", err)
+		return enviados, false
+	}
+	if completo {
+		c.ultReparo.Store(time.Now().UnixMilli())
+	}
+	return
+}
+
+// curar troca a cópia local danificada por uma boa de outro servidor. O
+// SHA-256 é conferido antes da troca; sem cópia boa, nada é mexido.
+func (c *Cluster) curar(ctx context.Context, m *Meta) bool {
+	for _, n := range c.ordem(m.B, m.K) {
+		if n.local {
+			continue
+		}
+		r, err := c.noLerBlob(ctx, n, m.Blob, 0)
+		if err != nil {
+			continue
+		}
+		_, _, err = c.arm.gravarBlob(m.Blob, r, m.Sha)
+		r.Close()
+		if err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// vistoriar relê todos os arquivos locais, confere o SHA-256 e troca os
+// danificados por uma cópia boa de outro servidor.
+func (c *Cluster) vistoriar(ctx context.Context, porSegundo int64) (ruins, curados int) {
+	c.arm.percorrer(200, func(ms []*Meta) error {
+		for _, m := range ms {
+			if m.Blob == "" {
+				continue
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			h := sha256.New()
+			ini := time.Now()
+			f, err := c.arm.abrirBlob(m.Blob, 0)
+			if err == nil {
+				_, err = io.Copy(h, f)
+				f.Close()
+			}
+			if porSegundo > 0 {
+				time.Sleep(time.Duration(float64(m.Tam)/float64(porSegundo)*float64(time.Second)) - time.Since(ini))
+			}
+			if err == nil && hex.EncodeToString(h.Sum(nil)) == m.Sha {
+				continue
+			}
+			if x, _ := c.arm.meta(m.B, m.K); x == nil || x.V != m.V {
+				continue // foi trocado ou apagado durante a vistoria
+			}
+			ruins++
+			curou := c.curar(ctx, m)
+			if curou {
+				curados++
+			}
+			slog.Error("arquivo danificado no disco", "balde", m.B, "objeto", m.K, "recuperado", curou)
+		}
+		return nil
+	})
+	return
+}
+
+func (c *Cluster) rotinas(ctx context.Context, reparoCada time.Duration) {
+	bater := func() { c.arm.gravarEstado("visto", []byte(strconv.FormatInt(time.Now().Unix(), 10))) }
+	bater()
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Minute):
+				bater()
+			}
+		}
+	}()
+	go func() { // vistoria semanal
+		for {
+			ult, _ := strconv.ParseInt(string(c.arm.estado("vistoria")), 10, 64)
+			if time.Since(time.Unix(ult, 0)) > 7*24*time.Hour {
+				if ult > 0 {
+					ruins, cur := c.vistoriar(ctx, 50<<20)
+					slog.Info("vistoria terminada", "danificados", ruins, "recuperados", cur)
+				}
+				if ctx.Err() == nil {
+					c.arm.gravarEstado("vistoria", []byte(strconv.FormatInt(time.Now().Unix(), 10)))
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Hour):
+			}
+		}
+	}()
+	go func() { // limpeza
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Hour):
+			}
+			c.limparEnvios(ctx)
+			if n := c.arm.limparOrfaos(); n > 0 {
+				slog.Info("arquivos sem uso removidos", "quantidade", n)
+			}
+		}
+	}()
+	if c.unico() {
+		return
+	}
+	go func() {
+		espera := min(reparoCada, 20*time.Second)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(espera):
+			case <-c.reparo:
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(min(reparoCada, 30*time.Second)):
+				}
+			}
+			n, ok := c.reparar(ctx)
+			if n > 0 {
+				slog.Info("reparo", "copias_enviadas", n, "completo", ok)
+			}
+			espera = reparoCada
+		}
+	}()
+}
+
+// limparEnvios cancela envios em partes abandonados há mais de 7 dias.
+func (c *Cluster) limparEnvios(ctx context.Context) {
+	for _, x := range []struct {
+		b string
+		d time.Duration
+	}{{bEnvios, 7 * 24 * time.Hour}, {bPartes, 8 * 24 * time.Hour}} {
+		desde := ""
+		for {
+			ms, fim, err := c.arm.listar(x.b, "", desde, 500)
+			if err != nil {
+				return
+			}
+			for _, m := range ms {
+				if !m.Del && time.Since(m.hora()) > x.d {
+					c.apagar(ctx, m.B, m.K)
+				}
+				desde = m.K + "\x00"
+			}
+			if fim {
+				break
+			}
+		}
+	}
+}

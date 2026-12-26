@@ -1,0 +1,394 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	bolt "go.etcd.io/bbolt"
+)
+
+// Meta é o registro de um objeto (ou de um item interno: balde, chave de
+// acesso, envio em partes). Vence sempre a maior versão V.
+type Meta struct {
+	B     string            `json:"b"`
+	K     string            `json:"k"`
+	V     string            `json:"v"`
+	Del   bool              `json:"del,omitempty"`
+	Blob  string            `json:"blob,omitempty"`
+	Tam   int64             `json:"tam,omitempty"`
+	Sha   string            `json:"sha,omitempty"` // SHA-256 do conteúdo já cifrado
+	Chave []byte            `json:"chave,omitempty"`
+	ETag  string            `json:"etag,omitempty"`
+	Tipo  string            `json:"tipo,omitempty"`
+	H     map[string]string `json:"h,omitempty"`
+	Soma  map[string]string `json:"soma,omitempty"`
+	Envio string            `json:"envio,omitempty"`
+	Mod   int64             `json:"mod"` // ms
+	Dados json.RawMessage   `json:"dados,omitempty"`
+}
+
+func (m *Meta) hora() time.Time { return time.UnixMilli(m.Mod).UTC() }
+
+var (
+	errSemEspaco  = errors.New("sem espaço em disco")
+	errSemBlob    = errors.New("conteúdo ausente")
+	bktMeta       = []byte("meta")
+	bktBlobs      = []byte("blobs")
+	bktEstado     = []byte("estado")
+	errNaoExiste  = errors.New("não existe")
+	errIDInvalido = errors.New("identificador inválido")
+)
+
+// Armazem guarda os dados deste servidor: um índice (bbolt) e os arquivos.
+type Armazem struct {
+	dir      string
+	db       *bolt.DB
+	minLivre int64
+	apagaJa  bool // servidor único: não precisa guardar marca de exclusão
+}
+
+func abrirArmazem(dir string, minLivre int64, apagaJa bool) (*Armazem, error) {
+	for _, d := range []string{"blobs", "tmp"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o700); err != nil {
+			return nil, err
+		}
+	}
+	// Restos de gravações interrompidas.
+	if l, err := os.ReadDir(filepath.Join(dir, "tmp")); err == nil {
+		defer func() {
+			for _, e := range l {
+				os.Remove(filepath.Join(dir, "tmp", e.Name()))
+			}
+		}()
+	}
+	db, err := bolt.Open(filepath.Join(dir, "indice.db"), 0o600, &bolt.Options{Timeout: 3 * time.Second, FreelistType: bolt.FreelistMapType})
+	if err != nil {
+		return nil, fmt.Errorf("abrindo o índice (há outro Paiol usando esta pasta?): %w", err)
+	}
+	db.MaxBatchDelay = 2 * time.Millisecond
+	err = db.Update(func(tx *bolt.Tx) error {
+		for _, b := range [][]byte{bktMeta, bktBlobs, bktEstado} {
+			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &Armazem{dir: dir, db: db, minLivre: minLivre, apagaJa: apagaJa}, nil
+}
+
+func chaveIdx(b, k string) []byte { return []byte(b + "\x00" + k) }
+
+func (a *Armazem) estado(nome string) (v []byte) {
+	a.db.View(func(tx *bolt.Tx) error {
+		v = append(v, tx.Bucket(bktEstado).Get([]byte(nome))...)
+		return nil
+	})
+	return
+}
+
+func (a *Armazem) gravarEstado(nome string, v []byte) error {
+	return a.db.Update(func(tx *bolt.Tx) error { return tx.Bucket(bktEstado).Put([]byte(nome), v) })
+}
+
+func (a *Armazem) meta(b, k string) (m *Meta, err error) {
+	err = a.db.View(func(tx *bolt.Tx) error {
+		if v := tx.Bucket(bktMeta).Get(chaveIdx(b, k)); v != nil {
+			m = &Meta{}
+			return json.Unmarshal(v, m)
+		}
+		return nil
+	})
+	return
+}
+
+func (a *Armazem) versoes(ks [][2]string) ([]string, error) {
+	r := make([]string, len(ks))
+	err := a.db.View(func(tx *bolt.Tx) error {
+		bk := tx.Bucket(bktMeta)
+		for i, k := range ks {
+			if v := bk.Get(chaveIdx(k[0], k[1])); v != nil {
+				var m struct{ V string }
+				if err := json.Unmarshal(v, &m); err != nil {
+					return err
+				}
+				r[i] = m.V
+			}
+		}
+		return nil
+	})
+	return r, err
+}
+
+// confirmar publica um registro. É idempotente e nunca troca um registro por
+// outro mais antigo.
+func (a *Armazem) confirmar(m *Meta) error {
+	if m.Blob != "" {
+		p, err := a.caminho(m.Blob)
+		if err != nil {
+			return err
+		}
+		st, err := os.Stat(p)
+		if err != nil || st.Size() != tamCifrado(m.Tam) {
+			return errSemBlob
+		}
+	}
+	v, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	var apagar string
+	err = a.db.Batch(func(tx *bolt.Tx) error {
+		apagar = ""
+		bk, bl := tx.Bucket(bktMeta), tx.Bucket(bktBlobs)
+		id := chaveIdx(m.B, m.K)
+		if ant := bk.Get(id); ant != nil {
+			var x Meta
+			if err := json.Unmarshal(ant, &x); err != nil {
+				return err
+			}
+			if x.V >= m.V {
+				if x.Blob != m.Blob {
+					apagar = m.Blob
+				}
+				return nil
+			}
+			if x.Blob != m.Blob {
+				apagar = x.Blob
+				if err := bl.Delete([]byte(x.Blob)); err != nil {
+					return err
+				}
+			}
+		}
+		if m.Blob != "" {
+			if err := bl.Put([]byte(m.Blob), id); err != nil {
+				return err
+			}
+		}
+		if m.Del && a.apagaJa {
+			return bk.Delete(id)
+		}
+		return bk.Put(id, v)
+	})
+	if err == nil && apagar != "" {
+		a.apagarBlob(apagar)
+	}
+	return err
+}
+
+// descartar remove a cópia local se ela ainda estiver na versão dada.
+func (a *Armazem) descartar(b, k, versao string) error {
+	var apagar string
+	err := a.db.Update(func(tx *bolt.Tx) error {
+		bk := tx.Bucket(bktMeta)
+		id := chaveIdx(b, k)
+		v := bk.Get(id)
+		if v == nil {
+			return nil
+		}
+		var x Meta
+		if err := json.Unmarshal(v, &x); err != nil || x.V != versao {
+			return err
+		}
+		if x.Blob != "" {
+			apagar = x.Blob
+			if err := tx.Bucket(bktBlobs).Delete([]byte(x.Blob)); err != nil {
+				return err
+			}
+		}
+		return bk.Delete(id)
+	})
+	if err == nil && apagar != "" {
+		a.apagarBlob(apagar)
+	}
+	return err
+}
+
+// listar devolve registros de um balde com o prefixo, a partir de "desde"
+// (inclusive), em ordem. fim indica que não há mais nada depois.
+func (a *Armazem) listar(b, prefixo, desde string, limite int) (r []*Meta, fim bool, err error) {
+	if desde < prefixo {
+		desde = prefixo
+	}
+	err = a.db.View(func(tx *bolt.Tx) error {
+		c := tx.Bucket(bktMeta).Cursor()
+		pre := chaveIdx(b, prefixo)
+		for k, v := c.Seek(chaveIdx(b, desde)); k != nil && bytes.HasPrefix(k, pre); k, v = c.Next() {
+			if len(r) >= limite {
+				return nil
+			}
+			m := &Meta{}
+			if err := json.Unmarshal(v, m); err != nil {
+				return err
+			}
+			r = append(r, m)
+		}
+		fim = true
+		return nil
+	})
+	return
+}
+
+// percorrer lê todos os registros locais em páginas, sem prender o índice.
+func (a *Armazem) percorrer(pag int, f func([]*Meta) error) error {
+	var de []byte
+	for {
+		var ms []*Meta
+		var prox []byte
+		err := a.db.View(func(tx *bolt.Tx) error {
+			c := tx.Bucket(bktMeta).Cursor()
+			k, v := c.Seek(de)
+			for ; k != nil && len(ms) < pag; k, v = c.Next() {
+				m := &Meta{}
+				if err := json.Unmarshal(v, m); err != nil {
+					return err
+				}
+				ms = append(ms, m)
+			}
+			prox = bytes.Clone(k)
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if len(ms) > 0 {
+			if err := f(ms); err != nil {
+				return err
+			}
+		}
+		if prox == nil {
+			return nil
+		}
+		de = prox
+	}
+}
+
+func (a *Armazem) caminho(id string) (string, error) {
+	if len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" {
+		return "", errIDInvalido
+	}
+	return filepath.Join(a.dir, "blobs", id[:2], id[2:4], id), nil
+}
+
+func (a *Armazem) disco() (livre, total int64) {
+	var s syscall.Statfs_t
+	if syscall.Statfs(a.dir, &s) != nil {
+		return 0, 0
+	}
+	return int64(s.Bavail) * int64(s.Bsize), int64(s.Blocks) * int64(s.Bsize)
+}
+
+func sincronizarPasta(p string) error {
+	d, err := os.Open(p)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// gravarBlob só torna o arquivo visível depois de estar inteiro no disco.
+// Se shaEsperado for dado, conteúdo diferente é recusado.
+func (a *Armazem) gravarBlob(id string, r io.Reader, shaEsperado string) (string, int64, error) {
+	dest, err := a.caminho(id)
+	if err != nil {
+		return "", 0, err
+	}
+	if l, _ := a.disco(); l < a.minLivre {
+		return "", 0, errSemEspaco
+	}
+	f, err := os.CreateTemp(filepath.Join(a.dir, "tmp"), id)
+	if err != nil {
+		return "", 0, err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.CopyBuffer(struct{ io.Writer }{io.MultiWriter(f, h)}, r, make([]byte, 256<<10))
+	if err != nil {
+		if errors.Is(err, syscall.ENOSPC) {
+			err = errSemEspaco
+		}
+		return "", 0, err
+	}
+	soma := hex.EncodeToString(h.Sum(nil))
+	if shaEsperado != "" && soma != shaEsperado {
+		return "", 0, errCorrompido
+	}
+	if err := f.Sync(); err != nil {
+		return "", 0, err
+	}
+	pasta := filepath.Dir(dest)
+	if _, err := os.Stat(pasta); err != nil {
+		if err := os.MkdirAll(pasta, 0o700); err != nil {
+			return "", 0, err
+		}
+		sincronizarPasta(filepath.Dir(pasta))
+		sincronizarPasta(filepath.Join(a.dir, "blobs"))
+	}
+	if err := os.Rename(f.Name(), dest); err != nil {
+		return "", 0, err
+	}
+	return soma, n, sincronizarPasta(pasta)
+}
+
+func (a *Armazem) abrirBlob(id string, de int64) (io.ReadCloser, error) {
+	p, err := a.caminho(id)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, errNaoExiste
+	} else if err != nil {
+		return nil, err
+	}
+	if _, err := f.Seek(de, io.SeekStart); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func (a *Armazem) apagarBlob(id string) {
+	if p, err := a.caminho(id); err == nil {
+		os.Remove(p)
+	}
+}
+
+// limparOrfaos apaga arquivos que nenhum registro usa há mais de um dia.
+func (a *Armazem) limparOrfaos() (n int) {
+	filepath.WalkDir(filepath.Join(a.dir, "blobs"), func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		i, err := d.Info()
+		if err != nil || time.Since(i.ModTime()) < 24*time.Hour {
+			return nil
+		}
+		usado := false
+		if a.db.View(func(tx *bolt.Tx) error {
+			usado = tx.Bucket(bktBlobs).Get([]byte(d.Name())) != nil
+			return nil
+		}) == nil && !usado {
+			os.Remove(p)
+			n++
+		}
+		return nil
+	})
+	return
+}

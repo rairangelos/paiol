@@ -1,0 +1,25 @@
+# Alternativa sem Docker: /etc/systemd/system/paiol.service
+# Requer o binário em /usr/local/bin/paiol e as variáveis em /etc/paiol.env (chmod 600).
+[Unit]
+Description=Paiol
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/paiol servir
+EnvironmentFile=/etc/paiol.env
+Environment=PAIOL_DADOS=/var/lib/paiol PAIOL_PORTA=127.0.0.1:9000
+DynamicUser=yes
+StateDirectory=paiol
+Restart=always
+TimeoutStopSec=30
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

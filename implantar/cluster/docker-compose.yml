@@ -1,0 +1,35 @@
+# Use este arquivo em CADA servidor do cluster. No .env de cada um:
+#   PAIOL_ACESSO, PAIOL_SEGREDO, PAIOL_CHAVE_MESTRA  -> iguais em todos
+#   PAIOL_SERVIDORES=http://10.0.0.1:9001,http://10.0.0.2:9001,http://10.0.0.3:9001 -> igual em todos
+#   PAIOL_ESTE_SERVIDOR=http://10.0.0.1:9001         -> o deste servidor
+#   IP_PRIVADO=10.0.0.1                              -> o deste servidor
+#   DOMINIO=arquivos.exemplo.com.br                  -> igual em todos
+services:
+  paiol:
+    build: ../..
+    image: paiol
+    restart: unless-stopped
+    env_file: .env
+    volumes: ["dados:/dados"]
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "${IP_PRIVADO:?coloque IP_PRIVADO no arquivo .env}:9001:9001"   # nunca exponha na internet
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 30s
+    logging: &log
+      options: { max-size: "50m", max-file: "5" }
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${DOMINIO:?coloque DOMINIO no arquivo .env} --to paiol:9000
+    ports: ["80:80", "443:443"]
+    volumes: ["caddy:/data"]
+    depends_on: [paiol]
+    logging: *log
+
+volumes:
+  dados:
+  caddy:
