@@ -4,15 +4,51 @@ Armazenamento de arquivos para o seu próprio servidor, compatível com a API do
 
 > **Versão 0.2.** Passa nos testes deste repositório, mas ainda não tem histórico de uso real. Mantenha um backup separado.
 
+**Neste guia:** [O que ele faz](#o-que-ele-faz) · [Instalar](#instalar-em-um-servidor) · [Usar](#usar) · [Comandos](#comandos) · [Porão](#porão-arquivos-parados-em-um-disco-mais-barato) · [Vários servidores](#crescer-para-vários-servidores) · [Segurança](#segurança) · [Backup](#backup) · [Atualizar](#atualizar) · [Resolver problemas](#resolver-problemas) · [Desinstalar](#desinstalar) · [Configuração](#configuração)
+
+## O que ele faz
+
+| Recurso | Como funciona |
+|---|---|
+| API do S3 | enviar, baixar (inteiro ou em parte), copiar, listar, apagar um ou vários |
+| Arquivos grandes | envio em partes, até 5 TB por arquivo |
+| Links temporários | para baixar ou enviar sem expor a chave, com validade de até 7 dias |
+| Chaves de acesso | uma por aplicação, limitada aos baldes dela, para ler ou gravar |
+| Baldes públicos | opcional; qualquer um com o link baixa, ninguém lista nem grava |
+| Envio direto do navegador | regras de CORS por balde |
+| Criptografia | todo conteúdo cifrado no disco (AES-256-GCM) |
+| Conferência | MD5, SHA e CRC no envio; dano no disco é detectado na leitura e numa vistoria semanal |
+| Porão | arquivos parados descem para o HD e voltam ao SSD quando usados (opcional) |
+| Cluster | 3 cópias de cada arquivo, conserto automático quando um servidor volta |
+| HTTPS | certificado automático com Caddy |
+| Instalador | detecta SSD e HD e faz as perguntas |
+
+O que ainda não existe está em [O que não tem](#o-que-não-tem).
+
 ## Instalar em um servidor
 
-Você precisa de Docker e, para acesso pela internet, de um domínio apontando para o servidor com as portas 80 e 443 abertas.
+Você precisa de:
+
+- Linux com [Docker](https://docs.docker.com/engine/install/) e o plugin Docker Compose;
+- para acesso pela internet, um domínio apontando para o servidor e as portas 80 e 443 abertas.
 
 ```sh
+git clone https://github.com/rairangelos/paiol.git
+cd paiol
 sudo ./instalar.sh
 ```
 
+No fim, confira se está tudo no ar:
+
+```sh
+sudo docker compose exec paiol /paiol estado
+```
+
 O instalador mostra os discos do servidor (SSD ou HD), pergunta onde guardar os arquivos, se você quer o [Porão](#porão-arquivos-parados-em-um-disco-mais-barato) e qual é o domínio. Ele nunca formata nem apaga disco. Rode de novo quando quiser mudar uma escolha: senhas e dados são mantidos.
+
+Sem domínio, o Paiol atende só dentro do próprio servidor, em `http://127.0.0.1:9000`. Serve para aplicações que rodam nele, ou para pôr atrás de um proxy que você já tenha. O proxy precisa repassar o cabeçalho `Host` original.
+
+Sem Docker: compile com `go build -o /usr/local/bin/paiol .` e use `implantar/paiol.service` (systemd).
 
 **Guarde uma cópia do `.env` fora do servidor.** Sem a `PAIOL_CHAVE_MESTRA`, ninguém recupera os arquivos.
 
@@ -61,7 +97,37 @@ AWS CLI:
 aws --endpoint-url https://arquivos.exemplo.com.br s3 cp gato.jpg s3://fotos/
 ```
 
-`paiol ajuda` lista os outros comandos, como remover chaves e tornar um balde público.
+Para o navegador enviar direto ao Paiol, gere um link de envio no seu sistema (`generate_presigned_url("put_object", ...)`) e libere a origem do site, com a chave de administrador:
+
+```sh
+aws --endpoint-url https://arquivos.exemplo.com.br s3api put-bucket-cors --bucket fotos --cors-configuration \
+  '{"CORSRules":[{"AllowedOrigins":["https://meusite.com.br"],"AllowedMethods":["PUT","GET"],"AllowedHeaders":["*"]}]}'
+```
+
+## Comandos
+
+Rode na pasta do Paiol. Este atalho encurta tudo (ponha no `~/.bashrc` para ficar permanente):
+
+```sh
+alias paiol='sudo docker compose --project-directory ~/paiol exec paiol /paiol'   # troque ~/paiol pela sua pasta
+```
+
+| Comando | O que faz |
+|---|---|
+| `paiol estado` | servidores no ar e espaço em disco |
+| `paiol balde criar NOME` | cria um balde |
+| `paiol balde listar` | mostra os baldes e quais são públicos |
+| `paiol balde publico NOME` | qualquer um com o link pode baixar |
+| `paiol balde privado NOME` | volta a exigir chave ou link temporário |
+| `paiol balde remover NOME` | remove, só se estiver vazio |
+| `paiol chave criar --nome APP --baldes fotos,site-* --nivel escrita` | cria uma chave; `leitura` só baixa e lista, `escrita` também envia e apaga |
+| `paiol chave listar` | mostra as chaves, sem os segredos |
+| `paiol chave remover ID` | corta o acesso em até 5 segundos |
+| `paiol porao` | situação do Porão |
+| `paiol balde porao NOME 90` | desce o que passar 90 dias sem uso; aceita também `sempre`, `desligado` e `padrao` |
+| `paiol porao agora` | faz a descida já, sem esperar a madrugada |
+| `paiol porao esvaziar` | traz tudo de volta ao SSD, para retirar o HD |
+| `paiol ajuda` | lista os comandos |
 
 ## Porão: arquivos parados em um disco mais barato
 
@@ -131,6 +197,46 @@ Um servidor fora do ar por 9 dias ou mais se recusa a voltar com os dados antigo
 ## Backup
 
 Replicação não é backup: um arquivo apagado some de todas as cópias. Copie para outro lugar com `rclone sync` ou `aws s3 sync`, usando uma chave de leitura. Uma cópia crua da pasta de dados só é confiável com o Paiol parado.
+
+## Atualizar
+
+```sh
+cd paiol
+cp .env ~/paiol.env.copia
+git pull
+sudo ./instalar.sh
+```
+
+O instalador já traz suas respostas anteriores: é só confirmar com Enter. Os arquivos ficam no lugar, e o serviço para por alguns segundos. Em cluster, atualize todos os servidores no mesmo momento. Não volte para uma versão anterior depois de usar o Porão: ela não enxerga os arquivos que estão no HD.
+
+## Resolver problemas
+
+Comece pelos registros:
+
+```sh
+sudo docker compose logs --tail 50 paiol
+```
+
+| O que aparece | O que fazer |
+|---|---|
+| `SignatureDoesNotMatch` | segredo errado, ou um proxy no caminho trocou o cabeçalho `Host` |
+| `InvalidAccessKeyId` | a chave foi removida ou digitada errado: `paiol chave listar` |
+| `AccessDenied` | a chave não alcança esse balde, ou é só de leitura |
+| `RequestTimeTooSkewed` | relógio errado no cliente ou no servidor; ative o NTP |
+| O cliente procura `balde.arquivos.exemplo.com.br` | ligue o modo "path style" no cliente, como nos exemplos de [Usar](#usar) |
+| `InsufficientStorage` | disco cheio; o Paiol reserva 1 GB (`PAIOL_MIN_LIVRE_MB`) |
+| `ServiceUnavailable` | em cluster, há servidores demais fora do ar: `paiol estado` |
+| "PAIOL_CHAVE_MESTRA diferente" | o `.env` não é o original; restaure a sua cópia |
+| "O HD está montado?" | monte o HD do Porão e rode `sudo docker compose up -d` |
+| HTTPS não funciona | confira se o domínio aponta para o servidor, as portas 80 e 443 e `sudo docker compose logs caddy` |
+
+## Desinstalar
+
+```sh
+sudo docker compose down
+```
+
+Isso para o Paiol e **mantém os arquivos**, nas pastas `PAIOL_PASTA_DADOS` e `PAIOL_PASTA_PORAO` do `.env`. Só apague essas pastas depois de copiar para outro lugar o que quiser guardar. Instalações vindas da versão 0.1 guardam os arquivos em um volume do Docker: nelas, `down -v` apaga tudo.
 
 ## O que não tem
 
