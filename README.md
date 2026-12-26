@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="marca/logo-escuro.svg">
+    <img src="marca/logo.svg" alt="Paiol" height="96">
+  </picture>
+</p>
+
 # Paiol
 
 Armazenamento de arquivos para o seu próprio servidor, compatível com a API do Amazon S3. Funciona com os programas e bibliotecas que já falam S3: basta trocar o endereço. Paiol é o depósito onde se guarda a colheita.
