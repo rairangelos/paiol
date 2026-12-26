@@ -27,7 +27,7 @@ import (
 	"time"
 )
 
-var versao = "0.1.0"
+var versao = "0.1.1"
 
 type Config struct {
 	Dados, Porta, Acesso, Segredo, Regiao, Dominio string
@@ -36,6 +36,7 @@ type Config struct {
 	Servidores                                     []string
 	Eu, PortaInterna                               string
 	Copias, MaxPedidos                             int
+	AdminRemoto                                    bool
 	MinLivre                                       int64
 	Reparo                                         time.Duration
 }
@@ -63,6 +64,7 @@ func lerConfig() (*Config, error) {
 		TLSCert: amb("PAIOL_TLS_CERT", ""), TLSChave: amb("PAIOL_TLS_CHAVE", ""),
 		PortaInterna: amb("PAIOL_PORTA_INTERNA", ":9001"), Eu: amb("PAIOL_ESTE_SERVIDOR", ""),
 	}
+	c.AdminRemoto = amb("PAIOL_ADMIN_REMOTO", "") == "sim"
 	var err error
 	if len(c.Acesso) < 3 || strings.Contains(c.Acesso, "/") {
 		return nil, errors.New("defina PAIOL_ACESSO (use: paiol gerar-config)")
@@ -226,6 +228,14 @@ type infoBalde struct {
 func novaCredencial() (id, seg string) {
 	id = "PAIOL" + base32.StdEncoding.EncodeToString(aleatorio(10))[:15]
 	return id, hexAleatorio(24)
+}
+
+// daPropriaMaquina diz se o pedido veio direto da linha de comando local, sem
+// passar por um proxy. Assim, a senha vazada não basta para criar chaves.
+func daPropriaMaquina(r *http.Request) bool {
+	h, _, err := net.SplitHostPort(r.RemoteAddr)
+	ip := net.ParseIP(h)
+	return err == nil && ip != nil && ip.IsLoopback() && r.Header.Get("X-Forwarded-For") == "" && r.Header.Get("Forwarded") == "" && r.Header.Get("Via") == ""
 }
 
 func (s *Servidor) admin(w http.ResponseWriter, r *http.Request, as *ctxAssin) error {

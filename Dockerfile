@@ -1,4 +1,4 @@
-FROM golang:1.25-alpine AS compilar
+FROM golang:1.27-alpine AS compilar
 WORKDIR /src
 COPY . .
 # As dependências vêm em terceiros/: a compilação não baixa nada da internet.

@@ -96,6 +96,11 @@ Um servidor fora do ar por 9 dias ou mais se recusa a voltar com os dados antigo
 - Baldes nascem privados. Balde público permite baixar arquivos pelo link, nunca listar ou gravar.
 - **Nomes de arquivos, tamanhos e metadados não são cifrados no disco.** Não ponha dados pessoais em nomes de arquivos.
 - A porta 9001 (conversa entre servidores) exige assinatura, mas deve ficar só na rede privada. O Docker publica portas por fora do `ufw`: confira o `IP_PRIVADO`.
+- Os comandos de administração só funcionam de dentro do servidor, mesmo com a senha certa.
+- Balde público ocupa no máximo metade dos pedidos simultâneos. O Paiol não limita acessos por IP: contra ataques de volume, ponha uma CDN ou um firewall na frente.
+- Arquivos HTML em balde público abrem no navegador como página do seu domínio. Use um domínio só para o Paiol, separado do seu sistema.
+- Não há cota por chave: quem pode gravar pode encher o disco (até o limite de `PAIOL_MIN_LIVRE_MB`).
+- A conversa entre servidores é assinada nos dois sentidos, mas nomes de arquivos trafegam legíveis se a rede não for cifrada. Prefira WireGuard.
 - O contêiner roda sem root e com o sistema de arquivos somente leitura.
 
 ## Backup
@@ -122,6 +127,7 @@ Versionamento, regras de expiração, trava de objetos, etiquetas, políticas em
 | `PAIOL_SERVIDORES`, `PAIOL_ESTE_SERVIDOR` | | endereços do cluster |
 | `PAIOL_COPIAS` | até 3 | cópias de cada arquivo |
 | `PAIOL_PORTA_INTERNA` | `:9001` | porta entre servidores |
+| `PAIOL_ADMIN_REMOTO` | | `sim` permite usar os comandos de administração de outra máquina |
 | `PAIOL_REPARO_SEGUNDOS` | `600` | intervalo do reparo |
 
 Qualquer uma aceita o sufixo `_ARQUIVO` para ler o valor de um arquivo (segredos do Docker).
@@ -130,7 +136,8 @@ Qualquer uma aceita o sufixo `_ARQUIVO` para ler o valor de um arquivo (segredos
 
 ```sh
 go test ./... && go build -o paiol .
-pip install boto3 && python3 testes/testar.py ./paiol
+pip install boto3 && python3 testes/testar.py ./paiol   # funcionamento
+python3 testes/invadir.py ./paiol                       # ataques
 ```
 
 `s3.go` traz a API; `auth.go`, as assinaturas; `cluster.go`, a replicação; `armazem.go`, o disco; `cripto.go`, a cifra. Dependências em `terceiros/`: [bbolt](https://github.com/etcd-io/bbolt) (MIT) e golang.org/x/sys (BSD).

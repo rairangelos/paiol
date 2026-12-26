@@ -65,12 +65,15 @@ type Servidor struct {
 	chaves    cache[credencial]
 	baldes    cache[*Balde]
 	vagas     chan struct{}
+	anonimos  chan struct{} // teto separado, para o público não ocupar tudo
+	saude     cache[bool]
 }
 
 func novoServidor(cfg *Config, c *Cluster) *Servidor {
-	s := &Servidor{cfg: cfg, c: c, kekChaves: derivar(cfg.Mestra, "chaves"), vagas: make(chan struct{}, cfg.MaxPedidos)}
+	s := &Servidor{cfg: cfg, c: c, kekChaves: derivar(cfg.Mestra, "chaves"), vagas: make(chan struct{}, cfg.MaxPedidos), anonimos: make(chan struct{}, max(cfg.MaxPedidos/2, 1))}
 	s.chaves.ttl = 5 * time.Second
 	s.baldes.ttl = 5 * time.Second
+	s.saude.ttl = 2 * time.Second
 	return s
 }
 
@@ -80,7 +83,20 @@ type resposta struct {
 	bytes  int64
 }
 
+// fimCorpo anota se o corpo do pedido foi lido até o fim.
+type fimCorpo struct {
+	r   io.Reader
+	fim bool
+}
+
+func (f *fimCorpo) Read(p []byte) (int, error) {
+	n, err := f.r.Read(p)
+	f.fim = f.fim || err == io.EOF
+	return n, err
+}
+
 func (r *resposta) WriteHeader(s int) {
+	http.NewResponseController(r.ResponseWriter).SetWriteDeadline(time.Now().Add(60 * time.Second))
 	if r.status == 0 {
 		r.status = s
 	}
@@ -101,15 +117,34 @@ func (s *Servidor) ServeHTTP(w0 http.ResponseWriter, r *http.Request) {
 	id := hexAleatorio(8)
 	w := &resposta{ResponseWriter: w0}
 	rc := http.NewResponseController(w)
+	// Um prazo que sobrou do pedido anterior, na mesma conexão, não pode valer aqui.
+	rc.SetWriteDeadline(time.Now().Add(60 * time.Second))
+	if len(r.TransferEncoding) > 0 {
+		// Impede que um segundo pedido venha contrabandeado depois do corpo.
+		w.Header().Set("Connection", "close")
+	}
+	// Se o corpo não foi lido até o fim, o Go ainda tenta descartá-lo; sem
+	// prazo, quem nunca termina de enviar prenderia a conexão para sempre.
+	corpo := &fimCorpo{r: r.Body}
+	defer func() {
+		if r.ContentLength != 0 && !corpo.fim {
+			rc.SetReadDeadline(time.Now().Add(5 * time.Second))
+		}
+	}()
 	r.Body = struct {
 		io.Reader
 		io.Closer
-	}{&corpoComPrazo{r.Body, rc}, r.Body}
+	}{&corpoComPrazo{corpo, rc}, r.Body}
 	w.Header().Set("Server", "Paiol")
 	w.Header().Set("X-Amz-Request-Id", id)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if r.URL.Path == "/_paiol/saude" {
-		if !s.c.saudavel(r.Context()) {
+		ok, tem := s.saude.pegar("")
+		if !tem {
+			ok = s.c.saudavel(r.Context())
+			s.saude.por("", ok)
+		}
+		if !ok {
 			w.WriteHeader(503)
 			io.WriteString(w, "indisponivel\n")
 			return
@@ -211,8 +246,16 @@ func (s *Servidor) atender(w *resposta, r *http.Request, nome *string) error {
 		return err
 	}
 	*nome = quem.ID
+	if quem.Anon {
+		select {
+		case s.anonimos <- struct{}{}:
+			defer func() { <-s.anonimos }()
+		default:
+			return eOcupado
+		}
+	}
 	if balde == "_paiol" {
-		if !quem.Admin || chave != "admin" || r.Method != "POST" {
+		if !quem.Admin || chave != "admin" || r.Method != "POST" || !(s.cfg.AdminRemoto || daPropriaMaquina(r)) {
 			return eAcesso
 		}
 		return s.admin(w, r, as)
@@ -236,6 +279,9 @@ func (s *Servidor) atender(w *resposta, r *http.Request, nome *string) error {
 		return true
 	}
 	if balde == "" {
+		if chave != "" {
+			return eNomeBalde
+		}
 		if quem.Anon {
 			return eAcesso
 		}

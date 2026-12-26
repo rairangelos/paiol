@@ -116,6 +116,37 @@ func (c *Cluster) assinar(metodo, uri, ts, sha string) string {
 	return hex.EncodeToString(hmac256(c.segredo, metodo+"\n"+uri+"\n"+ts+"\n"+sha))
 }
 
+// assinarResposta amarra a resposta ao pedido que a causou: quem estiver no
+// meio da rede não consegue forjar nem reaproveitar respostas.
+func (c *Cluster) assinarResposta(assinPedido string, status int, corpo []byte) string {
+	return hex.EncodeToString(hmac256(c.segredo, "resposta\n"+assinPedido+"\n"+strconv.Itoa(status)+"\n"+sha256hex(corpo)))
+}
+
+func (c *Cluster) conferirResposta(resp *http.Response, corpo []byte) error {
+	esp := c.assinarResposta(resp.Request.Header.Get("X-Paiol-Assinatura"), resp.StatusCode, corpo)
+	if !hmac.Equal([]byte(esp), []byte(resp.Header.Get("X-Paiol-Assinatura"))) {
+		return errors.New("resposta sem assinatura válida")
+	}
+	return nil
+}
+
+const maxResposta = 256 << 20
+
+func (c *Cluster) lerResposta(resp *http.Response, v any) error {
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxResposta))
+	if err != nil {
+		return err
+	}
+	if err := c.conferirResposta(resp, b); err != nil {
+		return err
+	}
+	if v == nil {
+		return nil
+	}
+	return json.Unmarshal(b, v)
+}
+
 func (c *Cluster) pedir(ctx context.Context, n *No, metodo, caminho string, q url.Values, corpo io.Reader, shaCorpo string) (*http.Response, error) {
 	if time.Now().UnixNano() < n.foraAte.Load() {
 		return nil, errors.New("servidor fora do ar: " + n.url)
@@ -141,8 +172,11 @@ func (c *Cluster) pedir(ctx context.Context, n *No, metodo, caminho string, q ur
 		return nil, err
 	}
 	if resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
+		if err := c.conferirResposta(resp, b); err != nil {
+			return nil, &erroRemoto{resp.StatusCode, err.Error() + ": " + strings.TrimSpace(string(b))}
+		}
 		switch resp.StatusCode {
 		case 404:
 			return nil, errNaoExiste
@@ -170,12 +204,7 @@ func (c *Cluster) pedirJSON(ctx context.Context, n *No, metodo, caminho string, 
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	if recebe == nil {
-		io.Copy(io.Discard, resp.Body)
-		return nil
-	}
-	return json.NewDecoder(resp.Body).Decode(recebe)
+	return c.lerResposta(resp, recebe)
 }
 
 func (c *Cluster) noMeta(ctx context.Context, n *No, b, k string) (*Meta, error) {
@@ -213,9 +242,8 @@ func (c *Cluster) noGravarBlob(ctx context.Context, n *No, id string, r io.Reade
 	if err != nil {
 		return "", 0, err
 	}
-	defer resp.Body.Close()
 	var x respBlob
-	err = json.NewDecoder(resp.Body).Decode(&x)
+	err = c.lerResposta(resp, &x)
 	return x.Sha, x.Tam, err
 }
 
@@ -268,6 +296,18 @@ func (c *Cluster) noListar(ctx context.Context, n *No, b, prefixo, desde string,
 
 func (c *Cluster) manipuladorInterno() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		rc.SetWriteDeadline(time.Now().Add(60 * time.Second))
+		inteiro := &fimCorpo{r: r.Body}
+		defer func() {
+			if r.ContentLength != 0 && !inteiro.fim {
+				rc.SetReadDeadline(time.Now().Add(5 * time.Second))
+			}
+		}()
+		r.Body = struct {
+			io.Reader
+			io.Closer
+		}{inteiro, r.Body}
 		ts, sha := r.Header.Get("X-Paiol-Hora"), r.Header.Get("X-Paiol-Corpo")
 		seg, _ := strconv.ParseInt(ts, 10, 64)
 		if !hmac.Equal([]byte(r.Header.Get("X-Paiol-Assinatura")), []byte(c.assinar(r.Method, r.RequestURI, ts, sha))) {
@@ -279,17 +319,28 @@ func (c *Cluster) manipuladorInterno() http.Handler {
 			return
 		}
 		responder := func(v any, err error) {
+			status := 200
+			var b []byte
+			if err == nil {
+				b, err = json.Marshal(v)
+			}
 			switch {
 			case errors.Is(err, errNaoExiste):
-				http.Error(w, err.Error(), 404)
+				status = 404
 			case errors.Is(err, errSemEspaco):
-				http.Error(w, err.Error(), 507)
+				status = 507
 			case err != nil:
-				http.Error(w, err.Error(), 500)
-			default:
-				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(v)
+				status = 500
 			}
+			if err != nil {
+				b = []byte(err.Error())
+				b = b[:min(len(b), 1000)]
+			}
+			http.NewResponseController(w).SetWriteDeadline(time.Now().Add(60 * time.Second))
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Paiol-Assinatura", c.assinarResposta(r.Header.Get("X-Paiol-Assinatura"), status, b))
+			w.WriteHeader(status)
+			w.Write(b)
 		}
 		q := r.URL.Query()
 		lerCorpo := func(v any) error {
