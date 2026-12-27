@@ -10,7 +10,9 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func xmlDe(pares ...string) string {
@@ -127,7 +129,8 @@ func TestEtiquetasDoCabecalho(t *testing.T) {
 		{pedidoEtiq("", D, "COPY"), "", src.Etiq},
 		{pedidoEtiq("", D, "REPLACE"), "", nil},
 		{pedidoEtiq("", D, "REPLACE", T, "n=2"), "", map[string]string{"n": "2"}},
-		{pedidoEtiq("", T, "n=2"), "InvalidArgument", nil}, // não é ignorado em silêncio
+		{pedidoEtiq("", T, "n=2"), "", src.Etiq},
+		{pedidoEtiq("", D, "COPY", T, "n=2"), "", src.Etiq},
 		{pedidoEtiq("", D, "TROCAR"), "InvalidArgument", nil},
 	} {
 		if e, err := etiquetasDaCopia(c.r, src); codigo(err) != c.cod || !maps.Equal(e, c.quer) {
@@ -358,4 +361,177 @@ func TestEtiquetasNoPorao(t *testing.T) {
 	}
 	espera(t, n.le("k", ""), "um")
 	integro(t, []*noTeste{n})
+}
+
+// noMeio roda acao uma vez, quando nos[0] vai ler a cópia em _versoes: entre as
+// duas leituras de ajustar. O nos[2] fica fora, para a leitura depender do nos[1].
+func noMeio(t *testing.T, nos []*noTeste, acao func()) {
+	t.Helper()
+	var ja atomic.Bool
+	f := func(_ http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/i/meta" && r.URL.Query().Get("b") == bVersoes && ja.CompareAndSwap(false, true) {
+			acao()
+		}
+		return false
+	}
+	time.Sleep(200 * time.Millisecond) // as leituras que sobraram da preparação não contam
+	nos[2].fora.Store(true)
+	nos[1].filtro.Store(&f)
+	t.Cleanup(func() {
+		if !ja.Load() {
+			t.Error("a ação do meio não rodou")
+		}
+	})
+}
+
+// iguais confere que o vigente e a cópia dele em _versoes têm as mesmas
+// etiquetas e a mesma V, antes e depois do reparo.
+func iguais(t *testing.T, nos []*noTeste, k, vid, etiq string) {
+	t.Helper()
+	for i := range 2 {
+		n := nos[0]
+		n.ve(t, k, "", "e", etiq)
+		n.ve(t, k, vid, "e", etiq)
+		vig, _ := n.c.registro(context.Background(), "bal", k)
+		cop, _ := n.c.registro(context.Background(), bVersoes, chaveVersao("bal", k, vid))
+		espera(t, vig.comoVersao().V, cop.V)
+		if i == 0 {
+			for _, x := range nos {
+				x.fora.Store(false)
+				x.filtro.Store(nil)
+			}
+			repararTodos(t, nos)
+		}
+	}
+	concorda(t, nos, k)
+	integro(t, nos)
+}
+
+// Numa versão que voltou, o vigente e a cópia têm V diferentes: dois ajustes ao
+// mesmo tempo podiam vencer um em cada.
+func TestAjustesSimultaneosEmVersaoQueVoltou(t *testing.T) {
+	nos := subirTeste(t, 3, 3)
+	versionar(t, nos, versAtivo)
+	v1 := nos[0].por(t, "k", "um")
+	nos[0].apagar(t, "k", nos[0].por(t, "k", "dois"))
+	noMeio(t, nos, func() {
+		for range 2 {
+			if cod, _, _ := nos[1].etiquetar("PUT", "k", "", xmlDe("e", "outro")); cod != "" {
+				t.Error(cod)
+			}
+		}
+	})
+	nos[0].poe(t, "k", "", "e", "este")
+	iguais(t, nos, "k", v1, "este")
+	espera(t, nos[0].le("k", ""), "um")
+}
+
+// Com o versionamento suspenso, o PUT troca a versão "null" entre as leituras.
+func TestAjusteComNullaTrocadaNoMeio(t *testing.T) {
+	nos := subirTeste(t, 3, 3)
+	versionar(t, nos, versSuspenso)
+	nos[0].por(t, "k", "um")
+	noMeio(t, nos, func() { nos[1].por(t, "k", "dois") })
+	nos[0].poe(t, "k", "", "e", "1")
+	iguais(t, nos, "k", vidNulo, "1")
+	espera(t, nos[0].le("k", ""), "dois")
+}
+
+// O servidor cai antes de igualar os dois registros: o reparo iguala.
+func TestQuedaNoMeioDoAjuste(t *testing.T) {
+	ctx := context.Background()
+	nos := subirTeste(t, 3, 3)
+	versionar(t, nos, versAtivo)
+	a := nos[0]
+	v1 := a.por(t, "k", "um")
+	a.apagar(t, "k", a.por(t, "k", "dois"))
+	vig, _ := a.c.registro(ctx, "bal", "k")
+	cop, _ := a.c.registro(ctx, bVersoes, chaveVersao("bal", "k", v1))
+	x := *cop
+	x.V, x.Etiq = versaoAjuste(cop.V), map[string]string{"e": "1"}
+	if err := a.c.espalhar(ctx, &x, a.c.donos("bal", "k")); err != nil {
+		t.Fatal(err)
+	}
+	if !vig.perdeuAjuste(&x) {
+		t.Fatal("deveria estar diferente")
+	}
+	repararTodos(t, nos)
+	iguais(t, nos, "k", v1, "1")
+	// E o acerto não passa por cima de uma gravação nova.
+	a.por(t, "k", "tres")
+	if err := a.c.acertarVigente(ctx, "bal", "k", ""); err != nil {
+		t.Fatal(err)
+	}
+	espera(t, nos[1].le("k", ""), "tres")
+}
+
+// O conteúdo é trocado ou apagado enquanto o ajuste é feito. Sem versões, o
+// antigo some de todos os servidores e o ajuste não tem mais onde entrar.
+func TestAjusteDuranteSobrescrita(t *testing.T) {
+	ctx := context.Background()
+	for _, est := range []string{"", versSuspenso} {
+		nos := subirTeste(t, 3, 3)
+		if est != "" {
+			versionar(t, nos, est)
+		}
+		ajustar := func(k, vid string, meio func()) error {
+			nos[0].por(t, k, "um")
+			vezes := 0
+			_, err := nos[0].c.ajustar(ctx, "bal", k, vid, func(m *Meta) error {
+				if vezes++; vezes == 1 {
+					meio()
+				}
+				m.Etiq = map[string]string{"e": "1"}
+				return nil
+			})
+			return err
+		}
+		for _, vid := range []string{"", vidNulo} {
+			k := "troca" + vid
+			if err := ajustar(k, vid, func() { nos[1].por(t, k, "dois") }); err != nil {
+				t.Fatalf("%q %q: %v", est, vid, err)
+			}
+			for _, n := range nos {
+				espera(t, n.le(k, ""), "dois")
+				n.ve(t, k, "", "e", "1")
+				n.ve(t, k, vidNulo, "e", "1")
+			}
+		}
+		if err := ajustar("apaga", "", func() { nos[1].apagar(t, "apaga", "") }); !errors.Is(err, errNaoExiste) {
+			t.Fatal(est, err)
+		}
+		espera(t, nos[2].le("apaga", ""), "NoSuchKey")
+		// Falta de servidores continua sendo erro, e não vira nova tentativa.
+		if err := ajustar("fora", "", func() { nos[1].fora.Store(true); nos[2].fora.Store(true) }); !errors.Is(err, errQuorum) {
+			t.Fatal(est, err)
+		}
+		nos[1].fora.Store(false)
+		nos[2].fora.Store(false)
+		repararTodos(t, nos)
+		integro(t, nos)
+	}
+}
+
+func TestEtiquetasECorsDoBaldeAoMesmoTempo(t *testing.T) {
+	emAmbos(t, func(t *testing.T, nos []*noTeste) {
+		a, z := nos[0], nos[len(nos)-1]
+		const cors = "<CORSConfiguration><CORSRule><AllowedOrigin>https://%d.br</AllowedOrigin><AllowedMethod>GET</AllowedMethod></CORSRule></CORSConfiguration>"
+		for i := range 10 {
+			var wg sync.WaitGroup
+			manda := func(f func(http.ResponseWriter, *http.Request, string, *ctxAssin) error, corpo string) {
+				defer wg.Done()
+				if err := f(httptest.NewRecorder(), httptest.NewRequest("PUT", "/bal", strings.NewReader(corpo)), "bal", &ctxAssin{}); err != nil {
+					t.Error(err)
+				}
+			}
+			wg.Add(2)
+			go manda(a.gravarEtiquetasBalde, xmlDe("i", fmt.Sprint(i)))
+			go manda(z.gravarCors, fmt.Sprintf(cors, i))
+			wg.Wait()
+			b, err := a.lerBalde(context.Background(), "bal")
+			if err != nil || b.Etiq["i"] != fmt.Sprint(i) || len(b.Cors) != 1 || b.Cors[0].Origens[0] != fmt.Sprintf("https://%d.br", i) {
+				t.Fatalf("rodada %d: %+v %v", i, b, err)
+			}
+		}
+	})
 }

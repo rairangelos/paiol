@@ -184,7 +184,7 @@ Bom saber:
 - Pôr etiquetas troca a lista inteira: envie também as que quer manter.
 - São até 10 por arquivo e 50 por balde. A chave tem até 128 caracteres e o valor, até 256: letras, números, espaços e `+ - = . _ : / @`. Chaves que começam com `aws:` são recusadas.
 - A data e o conteúdo do arquivo não mudam, nem é criada uma versão nova. Com o [versionamento](#versões-desfazer-uma-troca-ou-exclusão) ligado, cada versão tem as próprias etiquetas (`--version-id ID`), e enviar o arquivo de novo começa sem nenhuma.
-- Copiar leva as etiquetas junto. Para trocá-las na cópia, use `--tagging-directive REPLACE`.
+- Copiar leva as etiquetas junto. Para trocá-las na cópia, use `--tagging-directive REPLACE`: sem ele, como no S3, as etiquetas do pedido são ignoradas e valem as da origem.
 - Uma chave de `leitura` vê as etiquetas; uma de `escrita` também muda as dos arquivos. As do balde, só o administrador muda. Em balde público, quem baixa sem chave não as vê.
 - **Em cluster, só use etiquetas depois de atualizar todos os servidores.** Um servidor com versão antiga do Paiol guarda o arquivo, mas perde as etiquetas sem avisar. Se isso acontecer, atualize-o e ponha as etiquetas de novo.
 

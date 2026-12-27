@@ -133,12 +133,7 @@ func etiquetasDaCopia(r *http.Request, src *Meta) (map[string]string, error) {
 	case "REPLACE":
 		return etiquetasDoPedido(r)
 	case "", "COPY":
-		if t, err := textoEtiquetas(r); err != nil {
-			return nil, err
-		} else if t != "" {
-			return nil, &Erro{"InvalidArgument", "Para trocar as etiquetas na cópia, envie x-amz-tagging-directive: REPLACE.", 400}
-		}
-		return src.Etiq, nil
+		return src.Etiq, nil // como no S3, um x-amz-tagging sem REPLACE não vale
 	}
 	return nil, &Erro{"InvalidArgument", "x-amz-tagging-directive deve ser COPY ou REPLACE.", 400}
 }

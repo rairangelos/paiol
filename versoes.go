@@ -200,20 +200,15 @@ func (c *Cluster) reservar(ctx context.Context, m *Meta) error {
 	return nil
 }
 
-// ajustar muda um registro sem mudar o conteúdo: f altera a cópia recebida.
-// vid vazio é o objeto vigente. Uma gravação nova sempre vence o ajuste.
+// ajustar muda um registro sem mudar o conteúdo: f altera a cópia recebida e
+// pode ser chamada mais de uma vez. vid vazio é o objeto vigente. Uma gravação
+// nova sempre vence o ajuste.
 func (c *Cluster) ajustar(ctx context.Context, b, k, vid string, f func(*Meta) error) (*Meta, error) {
 	ctx = context.WithoutCancel(ctx)
-	est := ""
 	if c.unico() {
 		t := c.trava(b, k)
 		t.Lock()
 		defer t.Unlock()
-	} else {
-		var err error
-		if est, err = c.estadoVersoes(ctx, b); err != nil {
-			return nil, err
-		}
 	}
 	for range 10 {
 		vig, err := c.registro(ctx, b, k)
@@ -234,41 +229,71 @@ func (c *Cluster) ajustar(ctx context.Context, b, k, vid string, f func(*Meta) e
 				return nil, err
 			}
 		}
+		if ehVigente && m.seq() != vig.seq() {
+			continue // a "null" foi trocada entre as duas leituras
+		}
 		novo := *m
 		if err := f(&novo); err != nil {
 			return nil, err
 		}
-		novo.V, novo.VCop = versaoAjuste(m.V), ""
-		if est != "" && m.Vid == "" {
+		if err = c.espalharAjuste(ctx, vig, m, &novo, ehVigente); err == nil {
+			return &novo, nil
+		}
+		// Se o conteúdo lido foi trocado ou apagado no meio do caminho, nenhum
+		// servidor o tem mais: vale tentar de novo com o que ficou no lugar.
+		x, e := c.lerVersao(ctx, b, k, id)
+		if c.unico() || e == nil && x.seq() == m.seq() || e != nil && !errors.Is(e, errNaoExiste) {
+			return nil, err
+		}
+	}
+	return nil, errQuorum
+}
+
+// espalharAjuste publica novo, a mudança feita em m, e confere que o vigente e
+// a cópia dele em _versoes ficaram iguais.
+func (c *Cluster) espalharAjuste(ctx context.Context, vig, m, novo *Meta, ehVigente bool) error {
+	b, k := m.B, m.K
+	novo.V, novo.VCop = versaoAjuste(m.V), ""
+	if m.Vid == "" && !c.unico() {
+		est, err := c.estadoVersoesAgora(ctx, b)
+		if err != nil {
+			return err
+		}
+		if est != "" {
 			// Outro servidor pode estar gravando por cima, e já ter lido este
 			// objeto sem o ajuste para fazer dele a versão "null". O ajuste vai
 			// também para lá, depois de o original estar a salvo na maioria.
 			if err := c.espalhar(ctx, m.comoVersao(), c.donos(b, k)); err != nil {
-				return nil, err
+				return err
 			}
 			novo.Vid, novo.Seq = vidNulo, m.seq()
 		}
-		pub := &novo
-		if !ehVigente {
-			pub = novo.comoVersao()
-		} else if vig.V != m.V {
-			novo.V, novo.VCop = versaoAjuste(vig.V), novo.V
-		}
-		if err := c.espalhar(ctx, pub, c.donos(b, k)); err != nil {
-			return nil, err
-		}
-		if ehVigente || c.unico() {
-			return &novo, nil
-		}
-		// Se esta versão virou a vigente no meio do caminho, ajusta também lá.
-		if vig, err = c.registro(ctx, b, k); err != nil {
-			return nil, err
-		}
-		if !vig.vivo() || vig.versaoS3() != id {
-			return &novo, nil
-		}
 	}
-	return nil, errQuorum
+	pub := novo
+	if !ehVigente {
+		pub = novo.comoVersao()
+	} else if vig.V != m.V {
+		novo.V, novo.VCop = versaoAjuste(vig.V), novo.V
+	}
+	if err := c.espalhar(ctx, pub, c.donos(b, k)); err != nil || c.unico() || novo.Vid == "" {
+		return err
+	}
+	// Outro ajuste simultâneo pode ter vencido em só um dos dois registros, e
+	// esta versão pode ter acabado de virar a vigente. Vale o que ficou na cópia.
+	vig, err := c.registro(ctx, b, k)
+	if err != nil || !vig.vivo() || vig.Vid != novo.Vid {
+		return err
+	}
+	cop, err := c.registro(ctx, bVersoes, chaveVersao(b, k, novo.Vid))
+	if err != nil || !vig.perdeuAjuste(cop) {
+		return err
+	}
+	return c.acertarVigente(ctx, b, k, "")
+}
+
+// perdeuAjuste diz se a cópia do vigente em _versoes tem um ajuste que falta nele.
+func (m *Meta) perdeuAjuste(cop *Meta) bool {
+	return cop.vivo() && m.Vid != "" && m.Vid == cop.Vid && m.seq() == cop.seq() && cop.V > m.comoVersao().V
 }
 
 // excluirVersao apaga uma versão de vez. É o único caminho para isso: o que
@@ -408,8 +433,8 @@ func (c *Cluster) vigenteMorto(ctx context.Context, vig *Meta) (bool, error) {
 }
 
 // acertarVigente faz o vigente ser a versão viva mais nova (um marcador
-// também é uma versão). Só mexe se ele faltar, for mais velho que ela ou for de
-// uma versão apagada. piso é a maior V que quem chama conhece: a do acerto
+// também é uma versão). Só mexe se ele faltar, for mais velho que ela, não
+// tiver um ajuste dela ou for de uma versão apagada. piso é a maior V que quem chama conhece: a do acerto
 // passa dela, mas perde de qualquer gravação nova.
 func (c *Cluster) acertarVigente(ctx context.Context, b, k, piso string) error {
 	ctx = context.WithoutCancel(ctx)
@@ -432,7 +457,7 @@ func (c *Cluster) acertarVigente(ctx context.Context, b, k, piso string) error {
 			piso = max(piso, vig.V)
 		}
 		if vig.vivo() {
-			if topo == nil || topo.seq() <= vig.seq() {
+			if topo == nil || topo.seq() <= vig.seq() && !vig.perdeuAjuste(topo) {
 				if morto, err := c.vigenteMorto(ctx, vig); err != nil || !morto {
 					return err
 				}
@@ -453,7 +478,7 @@ func (c *Cluster) acertarVigente(ctx context.Context, b, k, piso string) error {
 }
 
 // conferente acha, no índice deste servidor, objetos cujo vigente não é a
-// versão mais nova: sobra de uma queda no meio de uma troca. Recebe os
+// versão mais nova, com o último ajuste: sobra de uma queda no meio de uma troca. Recebe os
 // registros em ordem e só consulta os outros servidores se algo divergir.
 type conferente struct {
 	c      *Cluster
@@ -491,7 +516,7 @@ func (f *conferente) fechar() error {
 	if err != nil {
 		return err
 	}
-	if topo == nil && (!vig.vivo() || vig.Vid == "") || topo != nil && vig.vivo() && vig.seq() >= topo.seq() {
+	if topo == nil && (!vig.vivo() || vig.Vid == "") || topo != nil && vig.vivo() && vig.seq() >= topo.seq() && !vig.perdeuAjuste(topo) {
 		return nil
 	}
 	if err := f.c.acertarVigente(f.ctx, b, k, ""); err != nil {

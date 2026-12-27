@@ -184,7 +184,8 @@ def etiquetas(s, base):
     cp = lambda k, **a: s.copy_object(Bucket=B, Key=k, CopySource={"Bucket": B, "Key": "b"}, **a)
     cp("c1"); cp("c2", TaggingDirective="REPLACE", Tagging="cor=azul"); cp("c3", TaggingDirective="REPLACE"); cp("c4", MetadataDirective="REPLACE", Metadata={"y": "2"})
     certo(tags(s, "c1") == tags(s, "c4") == tags(s, "b") and tags(s, "c2") == {"cor": "azul"} and tags(s, "c3") == {}, "copiar mantém ou troca as etiquetas")
-    certo(erro(lambda: cp("c5", Tagging="cor=azul"), "InvalidArgument") and erro(lambda: s.head_object(Bucket=B, Key="c5"), "404"), "etiqueta em cópia sem REPLACE é recusada às claras")
+    cp("c5", Tagging="cor=azul"); cp("c6", Tagging="cor=azul", TaggingDirective="COPY", MetadataDirective="REPLACE")
+    certo(tags(s, "c5") == tags(s, "c6") == tags(s, "b"), "etiqueta em cópia sem REPLACE não vale, como no S3")
     u = s.create_multipart_upload(Bucket=B, Key="mp", Tagging="em=partes")["UploadId"]
     e = s.upload_part(Bucket=B, Key="mp", UploadId=u, PartNumber=1, Body=b"1")["ETag"]
     s.complete_multipart_upload(Bucket=B, Key="mp", UploadId=u, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": e}]})
