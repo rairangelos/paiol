@@ -204,10 +204,16 @@ func (c *Cluster) reservar(ctx context.Context, m *Meta) error {
 // vid vazio é o objeto vigente. Uma gravação nova sempre vence o ajuste.
 func (c *Cluster) ajustar(ctx context.Context, b, k, vid string, f func(*Meta) error) (*Meta, error) {
 	ctx = context.WithoutCancel(ctx)
+	est := ""
 	if c.unico() {
 		t := c.trava(b, k)
 		t.Lock()
 		defer t.Unlock()
+	} else {
+		var err error
+		if est, err = c.estadoVersoes(ctx, b); err != nil {
+			return nil, err
+		}
 	}
 	for range 10 {
 		vig, err := c.registro(ctx, b, k)
@@ -233,6 +239,15 @@ func (c *Cluster) ajustar(ctx context.Context, b, k, vid string, f func(*Meta) e
 			return nil, err
 		}
 		novo.V, novo.VCop = versaoAjuste(m.V), ""
+		if est != "" && m.Vid == "" {
+			// Outro servidor pode estar gravando por cima, e já ter lido este
+			// objeto sem o ajuste para fazer dele a versão "null". O ajuste vai
+			// também para lá, depois de o original estar a salvo na maioria.
+			if err := c.espalhar(ctx, m.comoVersao(), c.donos(b, k)); err != nil {
+				return nil, err
+			}
+			novo.Vid, novo.Seq = vidNulo, m.seq()
+		}
 		pub := &novo
 		if !ehVigente {
 			pub = novo.comoVersao()

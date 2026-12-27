@@ -160,6 +160,69 @@ def basico(s, base):
     certo(http(url)[0] == 403, "link vence")
 
 
+def conj(d): return {"TagSet": [{"Key": k, "Value": v} for k, v in d.items()]}
+
+
+def tags(c, k, b="etiq", **a): return {t["Key"]: t["Value"] for t in c.get_object_tagging(Bucket=b, Key=k, **a)["TagSet"]}
+
+
+def etiquetas(s, base):
+    B = "etiq"; s.create_bucket(Bucket=B); D = {"projeto": "Colheita 2026", "ação": "a+b=c/@", "vazia": ""}
+    poe = lambda k, d, c=s, **a: c.put_object_tagging(Bucket=B, Key=k, Tagging=conj(d), **a)
+    conta = lambda k, **a: [f(Bucket=B, Key=k, **a)["ResponseMetadata"]["HTTPHeaders"].get("x-amz-tagging-count") for f in (s.head_object, s.get_object)]
+    s.put_object(Bucket=B, Key="a", Body=b"oi", Metadata={"x": "1"}); antes = s.head_object(Bucket=B, Key="a")
+    certo(tags(s, "a") == {} and conta("a") == [None, None], "objeto nasce sem etiquetas")
+    time.sleep(1.1); poe("a", D); h = s.head_object(Bucket=B, Key="a")
+    certo(tags(s, "a") == D and conta("a") == ["3", "3"], "etiquetar um objeto")
+    certo(all(h[x] == antes[x] for x in ("LastModified", "ETag", "Metadata", "ContentLength")) and s.get_object(Bucket=B, Key="a")["Body"].read() == b"oi", "etiquetar não muda o arquivo nem a data")
+    poe("a", {"só": "esta"})
+    certo(tags(s, "a") == {"só": "esta"}, "etiquetar de novo troca a lista toda")
+    s.delete_object_tagging(Bucket=B, Key="a")
+    certo(tags(s, "a") == {} and conta("a") == [None, None], "tirar as etiquetas")
+    s.put_object(Bucket=B, Key="b", Body=b"b", Tagging="cor=verde&nome=a%20b%2B&s")
+    certo(tags(s, "b") == {"cor": "verde", "nome": "a b+", "s": ""}, "enviar já com etiquetas")
+    cp = lambda k, **a: s.copy_object(Bucket=B, Key=k, CopySource={"Bucket": B, "Key": "b"}, **a)
+    cp("c1"); cp("c2", TaggingDirective="REPLACE", Tagging="cor=azul"); cp("c3", TaggingDirective="REPLACE"); cp("c4", MetadataDirective="REPLACE", Metadata={"y": "2"})
+    certo(tags(s, "c1") == tags(s, "c4") == tags(s, "b") and tags(s, "c2") == {"cor": "azul"} and tags(s, "c3") == {}, "copiar mantém ou troca as etiquetas")
+    certo(erro(lambda: cp("c5", Tagging="cor=azul"), "InvalidArgument") and erro(lambda: s.head_object(Bucket=B, Key="c5"), "404"), "etiqueta em cópia sem REPLACE é recusada às claras")
+    u = s.create_multipart_upload(Bucket=B, Key="mp", Tagging="em=partes")["UploadId"]
+    e = s.upload_part(Bucket=B, Key="mp", UploadId=u, PartNumber=1, Body=b"1")["ETag"]
+    s.complete_multipart_upload(Bucket=B, Key="mp", UploadId=u, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": e}]})
+    certo(tags(s, "mp") == {"em": "partes"}, "envio em partes com etiquetas")
+    url = s.generate_presigned_url("put_object", Params={"Bucket": B, "Key": "link", "Tagging": "via=link"}, ExpiresIn=60)
+    certo(http(url, "PUT", b"x", **{"x-amz-tagging": "via=link"})[0] == 200 and tags(s, "link") == {"via": "link"} and http(url, "PUT", b"x", **{"x-amz-tagging": "via=outra"})[0] == 403, "link assinado com etiquetas")
+
+    dez = {f"k{i}": "v" for i in range(10)}; poe("a", dez)
+    ruins = [({**dez, "k10": "v"}, "BadRequest"), ({"x" * 129: "v"}, "InvalidTag"), ({"x": "v" * 257}, "InvalidTag"), ({"aws:x": "v"}, "InvalidTag"), ({"x": "<b>"}, "InvalidTag")]
+    certo(all(erro(lambda: poe("a", d), c) for d, c in ruins) and erro(lambda: s.put_object_tagging(Bucket=B, Key="a", Tagging={"TagSet": [{"Key": "a", "Value": "1"}] * 2}), "InvalidTag") and tags(s, "a") == dez, "limites das etiquetas de objeto")
+    certo(erro(lambda: s.put_object(Bucket=B, Key="n", Body=b"", Tagging="&".join(f"k{i}=v" for i in range(11))), "BadRequest") and erro(lambda: s.put_object(Bucket=B, Key="n", Body=b"", Tagging="a=1&a=2"), "InvalidArgument") and erro(lambda: s.head_object(Bucket=B, Key="n"), "404"), "etiqueta inválida no envio: nada é gravado")
+    certo(erro(lambda: poe("nao-ha", dez), "NoSuchKey") and erro(lambda: tags(s, "nao-ha"), "NoSuchKey") and erro(lambda: tags(s, "a", VersionId="f" * 32), "NoSuchVersion"), "etiquetar o que não existe")
+
+    certo(erro(lambda: s.get_bucket_tagging(Bucket=B), "NoSuchTagSet"), "balde nasce sem etiquetas")
+    cin = {f"k{i}": "v" for i in range(50)}; s.put_bucket_tagging(Bucket=B, Tagging=conj(cin)); le = lambda: {t["Key"]: t["Value"] for t in s.get_bucket_tagging(Bucket=B)["TagSet"]}
+    certo(le() == cin and erro(lambda: s.put_bucket_tagging(Bucket=B, Tagging=conj({**cin, "a": "b"})), "BadRequest") and le() == cin, "etiquetas de balde, até 50")
+    s.delete_bucket_tagging(Bucket=B)
+    certo(erro(le, "NoSuchTagSet"), "tirar as etiquetas do balde"); s.put_bucket_tagging(Bucket=B, Tagging=conj(D))
+
+    s.put_bucket_versioning(Bucket=B, VersioningConfiguration={"Status": "Enabled"})
+    certo(le() == D, "ligar o versionamento mantém as etiquetas do balde")
+    v1 = s.put_object(Bucket=B, Key="v", Body=b"1", Tagging="n=1")["VersionId"]; v2 = s.put_object(Bucket=B, Key="v", Body=b"2", Tagging="n=2")["VersionId"]
+    r = poe("v", {"n": "um"}, VersionId=v1)
+    certo(r["VersionId"] == v1 and tags(s, "v") == {"n": "2"} and tags(s, "v", VersionId=v1) == {"n": "um"} and s.get_object_tagging(Bucket=B, Key="v")["VersionId"] == v2 and conta("v", VersionId=v1) == ["1", "1"] and len(ids(s, B, Prefix="v")) == 2, "etiquetas por versão, sem criar versão nova")
+    s.delete_object(Bucket=B, Key="v", VersionId=v2)
+    certo(tags(s, "v") == {"n": "um"}, "a etiqueta acompanha a versão que volta")
+    certo(s.delete_object_tagging(Bucket=B, Key="v", VersionId=v1)["VersionId"] == v1 and tags(s, "v") == {}, "tirar as etiquetas de uma versão"); poe("v", {"n": "fim"})
+    mk = s.delete_object(Bucket=B, Key="b")["VersionId"]
+    certo(all(erro(f, "MethodNotAllowed") for f in (lambda: tags(s, "b", VersionId=mk), lambda: poe("b", {}, VersionId=mk), lambda: s.delete_object_tagging(Bucket=B, Key="b", VersionId=mk))) and erro(lambda: poe("b", {"a": "b"}), "NoSuchKey") and tags(s, "b", VersionId="null")["cor"] == "verde", "marcador de exclusão não tem etiquetas")
+
+    def ch(nivel):
+        r = cli("chave", "criar", "--nome", "e", "--baldes", B, "--nivel", nivel)
+        return cliente(ak=re.search(r"Acesso:\s+(\S+)", r)[1], sk=re.search(r"Segredo:\s+(\S+)", r)[1])
+    l, g = ch("leitura"), ch("escrita"); N = "AccessDenied"; poe("a", {"g": "1"}, g)
+    certo(tags(l, "a") == {"g": "1"} and erro(lambda: poe("a", {}, l), N) and erro(lambda: l.delete_object_tagging(Bucket=B, Key="a"), N), "chave de leitura só lê etiquetas")
+    certo(all(erro(lambda: c.put_bucket_tagging(Bucket=B, Tagging=conj(D)), N) and erro(lambda: c.delete_bucket_tagging(Bucket=B), N) for c in (l, g)) and l.get_bucket_tagging(Bucket=B)["TagSet"], "só o administrador muda etiquetas de balde")
+
+
 def seguranca(s, base):
     certo(erro(lambda: cliente(sk="errado" * 8).list_buckets(), "SignatureDoesNotMatch"), "segredo errado")
     certo(erro(lambda: cliente(ak="PAIOLAAAAAAAAAAAAAAA").list_buckets(), "InvalidAccessKeyId"), "chave inexistente")
@@ -194,7 +257,7 @@ def seguranca(s, base):
     certo(http(base + "/fotos")[0] == 403 and http(base + "/fotos/a.txt", "PUT", b"x")[0] == 403 and http(base + "/fotos/a.txt", "DELETE")[0] == 403, "balde público: sem listar, gravar ou apagar")
     cli("balde", "privado", "fotos")
     certo(http(base + "/fotos/a.txt")[0] == 403, "voltar a privado")
-    certo(erro(lambda: s.put_object_tagging(Bucket="fotos", Key="a.txt", Tagging={"TagSet": [{"Key": "a", "Value": "b"}]}), "NotImplemented") and s.get_object(Bucket="fotos", Key="a.txt")["Body"].read() == b"oi", "recurso não suportado não estraga o arquivo")
+    certo(erro(lambda: s.put_object_acl(Bucket="fotos", Key="a.txt", ACL="public-read"), "NotImplemented") and s.get_object(Bucket="fotos", Key="a.txt")["Body"].read() == b"oi", "recurso não suportado não estraga o arquivo")
     certo(erro(lambda: s.put_object(Bucket="fotos", Key="pub", Body=b"", ACL="public-read"), "NotImplemented"), "ACL pública é recusada às claras")
     s.put_bucket_cors(Bucket="fotos", CORSConfiguration={"CORSRules": [{"AllowedOrigins": ["https://*.site.br"], "AllowedMethods": ["PUT"], "AllowedHeaders": ["*"]}]})
     p = lambda o: http(base + "/fotos/x", "OPTIONS", None, **{"Origin": o, "Access-Control-Request-Method": "PUT", "Access-Control-Request-Headers": "content-type"})[0]
@@ -318,6 +381,16 @@ def versoes(s, base):
     matar(0, 1, signal.SIGTERM)
 
 
+def etiquetas_cluster(cs):
+    """Com um servidor fora. Devolve a conferência para quando ele voltar."""
+    B = "nuvem"; ks = [f"o{i}" for i in range(10, 30)]
+    for i, k in enumerate(ks): cs[i % 3].put_object_tagging(Bucket=B, Key=k, Tagging=conj({"i": k}))
+    cs[0].put_object(Bucket=B, Key="nova", Body=b"x", Tagging="i=nova"); cs[1].put_bucket_tagging(Bucket=B, Tagging=conj({"b": "1"}))
+    ver = lambda c: all(tags(c, k, B) == {"i": k} for k in [*ks, "nova"])
+    certo(all(ver(c) for c in cs[:3]), "cluster: etiquetar com um servidor fora, e todos veem")
+    return lambda c: ver(c) and c.get_bucket_tagging(Bucket=B)["TagSet"] == [{"Key": "b", "Value": "1"}]
+
+
 def versoes_cluster(cs, n):
     B = "cofre"; cs[0].create_bucket(Bucket=B); le = lambda c, k, **a: c.get_object(Bucket=B, Key=k, **a)["Body"].read()
     ks = [f"k{i}" for i in range(12)]
@@ -394,7 +467,9 @@ def cluster():
     ps = [{"PartNumber": j + 1, "ETag": cs[j].upload_part(Bucket="nuvem", Key="mp", UploadId=u, PartNumber=j + 1, Body=g[j * (20 << 20):(j + 1) * (20 << 20)])["ETag"]} for j in range(3)]
     cs[2].complete_multipart_upload(Bucket="nuvem", Key="mp", UploadId=u, MultipartUpload={"Parts": ps})
     certo(cs[0].get_object(Bucket="nuvem", Key="mp")["Body"].read() == g, "partes enviadas a servidores diferentes")
-    versoes_cluster(cs, n)
+    ver = etiquetas_cluster(cs)
+    versoes_cluster(cs, n)  # traz de volta o servidor 3 e termina sem o 0
+    certo(ver(cs[3]), "cluster: quem voltou conhece as etiquetas")
     print(cli("estado", i=0, n=n))
 
 
@@ -403,7 +478,7 @@ def expansao():
     d = f"{TMP}/c1/0"
     ligar(0, 1); s = cliente()
     lv = lambda c: {(k, v, a, m): None if m else c.get_object(Bucket="cofre", Key=k, VersionId=v)["Body"].read() for k, v, a, m in ids(c, "cofre")}
-    vers = lv(s)
+    vers = lv(s); etq = lambda c: ({k: tags(c, k) for k in ("a", "c2", "mp", "v", "link")}, tags(c, "b", VersionId="null"), c.get_bucket_tagging(Bucket="etiq")["TagSet"]); etiqs = etq(s)
     antes = {c["Key"]: s.get_object(Bucket="fotos", Key=c["Key"])["Body"].read() for c in s.list_objects_v2(Bucket="fotos")["Contents"]}
     matar(0, 1, signal.SIGTERM)
     os.makedirs(f"{TMP}/c3"); shutil.copytree(d, f"{TMP}/c3/0")
@@ -418,12 +493,13 @@ def expansao():
     matar(0, 3)  # o servidor original some
     certo({x["Key"]: c.get_object(Bucket="fotos", Key=x["Key"])["Body"].read() for x in c.list_objects_v2(Bucket="fotos")["Contents"]} == antes, "de 1 para 3 servidores: dados migrados, original pode cair")
     certo(len(vers) > 5 and lv(c) == vers, "de 1 para 3 servidores: versões migradas")
+    certo(etiqs[0]["v"] == {"n": "fim"} and etq(c) == etiqs, "de 1 para 3 servidores: etiquetas migradas")
 
 
 try:
     ligar(0, 1)
     s = cliente(); base = "http://127.0.0.1:9200"
-    basico(s, base); seguranca(s, base); versoes(s, base); cluster(); expansao()
+    basico(s, base); etiquetas(s, base); seguranca(s, base); versoes(s, base); cluster(); expansao()
     logs = "".join(open(f"{TMP}/{f}").read() for f in os.listdir(TMP) if f.startswith("log"))
     certo("falha inesperada" not in logs and "DATA RACE" not in logs, "nenhuma falha inesperada nos registros")
     certo(SEG not in logs and "X-Amz-Signature" not in logs, "registros não vazam segredos")

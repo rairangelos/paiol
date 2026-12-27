@@ -41,11 +41,12 @@ const (
 )
 
 type Balde struct {
-	Criado  int64       `json:"criado"`
-	Publico bool        `json:"publico,omitempty"`
-	Porao   *float64    `json:"porao,omitempty"` // dias; nil = padrão da instalação, 0 = desligado
-	Cors    []RegraCors `json:"cors,omitempty"`
-	Versoes string      `json:"versoes,omitempty"` // Enabled, Suspended ou vazio (nunca ligado)
+	Criado  int64             `json:"criado"`
+	Publico bool              `json:"publico,omitempty"`
+	Porao   *float64          `json:"porao,omitempty"` // dias; nil = padrão da instalação, 0 = desligado
+	Cors    []RegraCors       `json:"cors,omitempty"`
+	Versoes string            `json:"versoes,omitempty"` // Enabled, Suspended ou vazio (nunca ligado)
+	Etiq    map[string]string `json:"etiq,omitempty"`
 }
 
 type RegraCors struct {
@@ -250,8 +251,8 @@ func (s *Servidor) separar(r *http.Request) (balde, chave string) {
 }
 
 // Parâmetros que mudam o sentido do pedido. Os que não atendemos são
-// recusados: ignorá-los faria, por exemplo, "PUT objeto?tagging" sobrescrever
-// o arquivo com o XML das etiquetas.
+// recusados: ignorá-los faria, por exemplo, "PUT objeto?acl" sobrescrever o
+// arquivo com o XML da ACL.
 var subrecursos = strings.Fields("accelerate acl analytics attributes cors delete encryption intelligent-tiering inventory legal-hold lifecycle location logging metrics notification object-lock ownershipControls partNumber policy policyStatus publicAccessBlock replication requestPayment restore retention select tagging torrent uploadId uploads versionId versioning versions website session renameObject metadataTable")
 
 func (s *Servidor) atender(w *resposta, r *http.Request, nome *string) error {
@@ -352,6 +353,10 @@ func (s *Servidor) atender(w *resposta, r *http.Request, nome *string) error {
 			return s.apagarBalde(w, r, balde)
 		case r.Method == "PUT" && so("versioning"):
 			return s.gravarVersionamento(w, r, balde, as)
+		case r.Method == "PUT" && so("tagging"):
+			return s.gravarEtiquetasBalde(w, r, balde, as)
+		case r.Method == "DELETE" && so("tagging"):
+			return s.mudarBalde(ctx, balde, func(b *Balde) { b.Etiq = nil }, w, 204)
 		case r.Method == "PUT" && so("cors"):
 			return s.gravarCors(w, r, balde, as)
 		case r.Method == "DELETE" && so("cors"):
@@ -365,6 +370,8 @@ func (s *Servidor) atender(w *resposta, r *http.Request, nome *string) error {
 	switch {
 	case leitura && (so() || so("versionId") || (so("partNumber") || so("partNumber", "versionId")) && q.Get("partNumber") == "1"):
 		return s.baixar(w, r, balde, chave, bd, quem)
+	case (r.Method == "GET" || r.Method == "PUT" || r.Method == "DELETE") && (so("tagging") || so("tagging", "versionId")):
+		return s.etiquetasObjeto(w, r, balde, chave, bd, as)
 	case r.Method == "GET" && so("uploadId"):
 		return s.listarPartes(w, r, balde, chave)
 	case r.Method == "PUT" && so():
@@ -563,7 +570,10 @@ func (s *Servidor) baldeGET(w http.ResponseWriter, r *http.Request, nome string,
 	case so("lifecycle"):
 		return &Erro{"NoSuchLifecycleConfiguration", "Não há regra de ciclo de vida.", 404}
 	case so("tagging"):
-		return &Erro{"NoSuchTagSet", "Não há etiquetas.", 404}
+		if len(bd.Etiq) == 0 {
+			return &Erro{"NoSuchTagSet", "Não há etiquetas.", 404}
+		}
+		return escreverEtiquetas(w, bd.Etiq)
 	case so("object-lock"):
 		return &Erro{"ObjectLockConfigurationNotFoundError", "Não há trava de objetos.", 404}
 	}
@@ -938,7 +948,9 @@ func lerCabecalhos(r *http.Request, m *Meta) error {
 	if tam > 16<<10 {
 		return &Erro{"MetadataTooLarge", "Metadados grandes demais.", 400}
 	}
-	return nil
+	var err error
+	m.Etiq, err = etiquetasDoPedido(r)
+	return err
 }
 
 func recusarNaoSuportados(r *http.Request) error {
@@ -947,9 +959,6 @@ func recusarNaoSuportados(r *http.Request) error {
 		if strings.HasPrefix(k, "X-Amz-Server-Side-Encryption-Customer") || strings.HasPrefix(k, "X-Amz-Object-Lock") || strings.HasPrefix(k, "X-Amz-Grant-") || k == "X-Amz-Website-Redirect-Location" {
 			return eNaoImplementado
 		}
-	}
-	if h.Get("X-Amz-Tagging") != "" {
-		return eNaoImplementado
 	}
 	if v := h.Get("X-Amz-Server-Side-Encryption"); v != "" && v != "AES256" {
 		return eNaoImplementado
@@ -1175,6 +1184,9 @@ func (s *Servidor) baixar(w http.ResponseWriter, r *http.Request, balde, chave s
 				}
 			}
 		}
+		if len(m.Etiq) > 0 && !quem.Anon {
+			h.Set("X-Amz-Tagging-Count", strconv.Itoa(len(m.Etiq)))
+		}
 		h.Set("Accept-Ranges", "bytes")
 		h.Set("X-Amz-Server-Side-Encryption", "AES256")
 		h.Set("Content-Length", strconv.FormatInt(ate-de+1, 10))
@@ -1337,6 +1349,9 @@ func (s *Servidor) copiar(w http.ResponseWriter, r *http.Request, balde, chave s
 		}
 		m.Tipo, m.H = src.Tipo, src.H
 	}
+	if m.Etiq, err = etiquetasDaCopia(r, src); err != nil {
+		return err
+	}
 	m.Soma = src.Soma
 	if cond == nil {
 		if err := s.c.reservar(r.Context(), m); err != nil {
@@ -1408,6 +1423,9 @@ func (s *Servidor) enviarParte(w http.ResponseWriter, r *http.Request, balde, ch
 	}
 	if err := recusarNaoSuportados(r); err != nil {
 		return err
+	}
+	if t, err := textoEtiquetas(r); err != nil || t != "" {
+		return &Erro{"InvalidArgument", "As etiquetas vão no início do envio em partes, não em cada parte.", 400}
 	}
 	if _, err := s.envio(r.Context(), balde, chave, id); err != nil {
 		return err
