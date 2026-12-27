@@ -5,9 +5,11 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -348,5 +350,205 @@ func TestMassaDeVersoes(t *testing.T) {
 				return nil
 			})
 		}
+	}
+}
+
+// A "null" nova chega enquanto outro servidor apaga a "null" velha: a exclusão
+// vale só para a que foi lida.
+func TestNullNovaDuranteExclusao(t *testing.T) {
+	nos := subirTeste(t, 3, 3)
+	versionar(t, nos, versAtivo)
+	nos[0].por(t, "k", "um")
+	versionar(t, nos, versSuspenso)
+	nos[0].por(t, "k", "velha")
+	if _, err := nos[1].c.excluirVersao(context.Background(), "bal", "k", vidNulo, func(*Meta) error { nos[0].por(t, "k", "nova"); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		espera(t, nos[2].le("k", ""), "nova")
+		espera(t, nos[2].le("k", vidNulo), "nova")
+		concorda(t, nos, "k")
+		repararTodos(t, nos)
+	}
+	integro(t, nos)
+}
+
+// Uma gravação já numerada, confirmada enquanto outro servidor troca o
+// vigente, nunca deixa de ser a vigente, nem por um instante.
+func TestTrocaNaoEscondeGravacao(t *testing.T) {
+	ctx := context.Background()
+	for _, caso := range []string{"voltarAnterior", "acertarVigente"} {
+		nos := subirTeste(t, 3, 3)
+		versionar(t, nos, versAtivo)
+		a, b := nos[0], nos[1]
+		a.por(t, "k", "")
+		a.por(t, "k", "")
+		v3 := a.por(t, "k", "")
+		if caso == "acertarVigente" { // quem apagou a v3 caiu antes de acertar o vigente
+			x, err := a.c.lerVersao(ctx, "bal", "k", v3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := a.c.espalhar(ctx, &Meta{B: bVersoes, K: chaveVersao("bal", "k", v3), V: versaoTroca(x.V), Vid: v3, Seq: x.seq(), Del: true}, a.c.donos("bal", "k")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w := &Meta{B: "bal", K: "k", V: proximaVersao(nil), Mod: time.Now().UnixMilli()}
+		w.numerar(versAtivo)
+		fora := func() bool {
+			v, err := a.c.registro(ctx, "bal", "k")
+			return err != nil || v == nil || v.Vid != w.Vid
+		}
+		// Os dois outros servidores seguram a resposta até w estar gravada:
+		// assim ela sempre chega entre a leitura de b e a troca que ele faz.
+		var uma sync.Once
+		var feito, ruim atomic.Bool
+		f := func(_ http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path == "/i/meta" && strings.HasSuffix(r.URL.Query().Get("k"), "\x00null") {
+				uma.Do(func() {
+					if err := a.c.espalhar(ctx, w, a.c.donos("bal", "k")); err != nil {
+						t.Error(err)
+					}
+					feito.Store(true)
+				})
+			} else if r.URL.Path == "/i/listar" && feito.Load() && fora() {
+				ruim.Store(true)
+			}
+			return false
+		}
+		nos[0].filtro.Store(&f)
+		nos[2].filtro.Store(&f)
+		var err error
+		if caso == "acertarVigente" {
+			err = b.c.acertarVigente(ctx, "bal", "k", "")
+		} else {
+			_, err = b.c.excluirVersao(ctx, "bal", "k", v3, nil)
+		}
+		nos[0].filtro.Store(nil)
+		nos[2].filtro.Store(nil)
+		if err != nil || !feito.Load() {
+			t.Fatal(caso, err, feito.Load())
+		}
+		if ruim.Load() || fora() {
+			t.Errorf("%s: gravação confirmada saiu do lugar (no meio: %v, no fim: %v)", caso, ruim.Load(), fora())
+		}
+	}
+}
+
+// Quem reservou o número há tempos e perdeu a vez para uma versão já apagada
+// não esconde a gravação que chega enquanto ele publica.
+func TestReservadaNaoEscondeGravacao(t *testing.T) {
+	ctx := context.Background()
+	nos := subirTeste(t, 3, 3)
+	versionar(t, nos, versAtivo)
+	a, b := nos[0], nos[1]
+	m := &Meta{B: "bal", K: "k"}
+	if err := a.c.reservar(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	b.apagar(t, "k", b.por(t, "k", "rapida"))
+	if err := a.c.gravar(ctx, m, strings.NewReader("lenta"), 5, func(*Meta) error { b.por(t, "k", "nova"); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		espera(t, b.le("k", ""), "nova")
+		espera(t, b.le("k", m.Vid), "lenta")
+		concorda(t, nos, "k")
+		repararTodos(t, nos)
+	}
+	integro(t, nos)
+}
+
+// Uma gravação recusada por falta de maioria pode ter ficado em um servidor só.
+// Apagá-la precisa valer também lá, ou o reparo a traria de volta.
+func TestApagarVersaoDaMinoria(t *testing.T) {
+	ctx := context.Background()
+	nos := subirTeste(t, 3, 3)
+	so := nos[2]
+	confirma := func(k string, versionada bool) {
+		t.Helper()
+		id := hexAleatorio(16)
+		m := &Meta{B: "bal", K: k, V: proximaVersao(nil), Blob: id, Tam: 1}
+		sha, _, err := so.c.arm.gravarBlob(id, bytes.NewReader(make([]byte, tamCifrado(m.Tam))), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Sha = sha
+		if versionada {
+			m.numerar(versAtivo)
+		}
+		if err := so.c.arm.confirmar(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	confirma("antigo", false) // de antes do versionamento: é a "null"
+	versionar(t, nos, versAtivo)
+	nos[0].por(t, "k", "um")
+	confirma("k", true)
+	confirma("sozinha", true)
+	for _, k := range []string{"antigo", "k", "sozinha"} {
+		vig, err := so.c.arm.meta("bal", k)
+		if err != nil || !vig.vivo() {
+			t.Fatal(k, vig, err)
+		}
+		vid := vig.versaoS3()
+		// O servidor que a tem demora: a maioria responde antes dele.
+		f := func(_ http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path == "/i/meta" {
+				time.Sleep(200 * time.Millisecond)
+			}
+			return false
+		}
+		so.filtro.Store(&f)
+		x, err := nos[0].c.excluirVersao(ctx, "bal", k, vid, nil)
+		so.filtro.Store(nil)
+		if err != nil || x == nil {
+			t.Fatal(k, "a versão existe em um servidor e não foi achada", err)
+		}
+		// Apagar de novo, ou apagar o que nunca existiu, continua sem erro.
+		for _, v := range []string{vid, novoVid(1)} {
+			if x, err := nos[0].c.excluirVersao(ctx, "bal", k, v, nil); err != nil || x != nil {
+				t.Fatal(k, x, err)
+			}
+		}
+		repararTodos(t, nos)
+		for _, n := range nos {
+			espera(t, n.le(k, vid), "NoSuchVersion")
+		}
+	}
+	for _, n := range nos {
+		espera(t, n.le("k", ""), "um")
+		espera(t, n.le("antigo", ""), "NoSuchKey")
+		espera(t, n.le("sozinha", ""), "NoSuchKey")
+	}
+	integro(t, nos)
+}
+
+// A configuração de um balde vale pelo prazo do cache a partir do início da
+// leitura: uma leitura demorada pode trazer um valor que já mudou.
+func TestCacheDoBaldeContaALeitura(t *testing.T) {
+	nos := subirTeste(t, 3, 3)
+	a := nos[0]
+	a.baldes.ttl = 300 * time.Millisecond
+	f := func(_ http.ResponseWriter, r *http.Request) bool {
+		time.Sleep(400 * time.Millisecond)
+		return false
+	}
+	nos[1].filtro.Store(&f)
+	nos[2].filtro.Store(&f)
+	if _, err := a.balde(context.Background(), "bal"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := a.baldes.pegar("bal"); ok {
+		t.Fatal("o cache guardou uma leitura já vencida")
+	}
+	nos[1].filtro.Store(nil)
+	nos[2].filtro.Store(nil)
+	a.baldes.ttl = time.Minute
+	if _, err := a.balde(context.Background(), "bal"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := a.baldes.pegar("bal"); !ok {
+		t.Fatal("o cache não guardou nada")
 	}
 }

@@ -265,7 +265,9 @@ func (c *Cluster) excluirVersao(ctx context.Context, b, k, vid string, cond func
 	}
 	m, err := c.lerVersao(ctx, b, k, vid)
 	if errors.Is(err, errNaoExiste) {
-		return nil, nil
+		if m = c.versaoDaMinoria(ctx, b, k, vid); m == nil {
+			return nil, nil
+		}
 	} else if err != nil {
 		return nil, err
 	}
@@ -313,6 +315,27 @@ func (c *Cluster) excluirVersao(ctx context.Context, b, k, vid string, cond func
 		}
 	}
 	return m, c.acertarVigente(ctx, b, k, morta.V)
+}
+
+// versaoDaMinoria procura em todos os servidores no ar uma versão que a maioria
+// não conhece: a de uma gravação que não chegou a ser confirmada. Sem apagá-la
+// também, o reparo a espalharia depois de o cliente ouvir que ela não existe.
+func (c *Cluster) versaoDaMinoria(ctx context.Context, b, k, vid string) *Meta {
+	if c.unico() {
+		return nil
+	}
+	if m := c.emTodos(ctx, bVersoes, chaveVersao(b, k, vid)); m != nil {
+		if m.Del {
+			return nil
+		}
+		return m.comoObjeto()
+	}
+	if vid == vidNulo { // objeto de antes do versionamento
+		if m := c.emTodos(ctx, b, k); m.vivo() && m.Vid == "" {
+			return m
+		}
+	}
+	return nil
 }
 
 // novoVigente monta o registro do objeto a partir de uma versão, ou uma

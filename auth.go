@@ -84,13 +84,16 @@ func (c *cache[T]) pegar(k string) (v T, ok bool) {
 	}
 	return x.v, true
 }
-func (c *cache[T]) por(k string, v T) {
+func (c *cache[T]) por(k string, v T) { c.porDesde(k, v, time.Now()) }
+
+// porDesde conta o prazo a partir de ini, para quando ler o valor pode demorar.
+func (c *cache[T]) porDesde(k string, v T, ini time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.m == nil || len(c.m) > 10000 {
 		c.m = map[string]itemCache[T]{}
 	}
-	c.m[k] = itemCache[T]{v, time.Now().Add(c.ttl)}
+	c.m[k] = itemCache[T]{v, ini.Add(c.ttl)}
 }
 func (c *cache[T]) tirar(k string) { c.mu.Lock(); delete(c.m, k); c.mu.Unlock() }
 

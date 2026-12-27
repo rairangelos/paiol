@@ -396,9 +396,12 @@ func (s *Servidor) balde(ctx context.Context, nome string) (*Balde, error) {
 	if b, ok := s.baldes.pegar(nome); ok {
 		return b, nil
 	}
+	// O prazo conta do início da leitura: gravarVersionamento espera que, passado
+	// ele, ninguém mais use a configuração antiga.
+	ini := time.Now()
 	b, err := s.lerBalde(ctx, nome)
 	if err == nil {
-		s.baldes.por(nome, b)
+		s.baldes.porDesde(nome, b, ini)
 	}
 	return b, err
 }

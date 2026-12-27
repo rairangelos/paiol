@@ -475,6 +475,24 @@ func (c *Cluster) registro(ctx context.Context, b, k string) (*Meta, error) {
 	return m, nil
 }
 
+// emTodos lê o registro mais novo entre todos os servidores no ar, donos ou não.
+func (c *Cluster) emTodos(ctx context.Context, b, k string) (m *Meta) {
+	ch := make(chan *Meta, len(c.nos))
+	for _, n := range c.nos {
+		go func() {
+			x, err := c.noMeta(ctx, n, b, k)
+			if err != nil {
+				x = nil
+			}
+			ch <- x
+		}()
+	}
+	for range c.nos {
+		m = maisNovo(m, <-ch)
+	}
+	return m
+}
+
 // ler devolve o registro vigente ou errNaoExiste. Marcador de exclusão conta
 // como inexistente, menos em _versoes, onde ele é um item como os outros.
 func (c *Cluster) ler(ctx context.Context, b, k string) (*Meta, error) {
