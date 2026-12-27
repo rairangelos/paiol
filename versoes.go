@@ -41,7 +41,7 @@ func chaveVersao(b, k, vid string) string { return b + "\x00" + k + "\x00" + vid
 // origem traduz a chave de uma versão para o objeto a que ela pertence. Vale
 // para tudo o que depende do nome: servidores donos, chave de cifra e Porão.
 func origem(b, k string) (string, string) {
-	if b != bVersoes {
+	if b != bVersoes && b != bTravas {
 		return b, k
 	}
 	b, k, _ = strings.Cut(k, "\x00")
@@ -319,8 +319,14 @@ func (m *Meta) perdeuAjuste(cop *Meta) bool {
 // excluirVersao apaga uma versão de vez. É o único caminho para isso: o que
 // puder impedir uma exclusão definitiva deve ser conferido aqui. cond, se
 // houver, recebe a versão antes de ela ser apagada. Devolve a versão apagada,
-// ou nil se ela já não existia.
+// ou nil se ela já não existia. Se a versão estiver travada, devolve eTravado.
 func (c *Cluster) excluirVersao(ctx context.Context, b, k, vid string, cond func(*Meta) error) (*Meta, error) {
+	return c.excluirVersaoFurando(ctx, b, k, vid, false, cond)
+}
+
+// excluirVersaoFurando é excluirVersao com a opção de passar por cima de uma
+// retenção GOVERNANCE, só para o administrador que pediu isso.
+func (c *Cluster) excluirVersaoFurando(ctx context.Context, b, k, vid string, fura bool, cond func(*Meta) error) (*Meta, error) {
 	ctx = context.WithoutCancel(ctx)
 	if c.unico() {
 		t := c.trava(b, k)
@@ -344,18 +350,36 @@ func (c *Cluster) excluirVersao(ctx context.Context, b, k, vid string, cond func
 			return nil, err
 		}
 	}
+	// Antes de mexer em qualquer coisa. Daqui em diante, ninguém mais a trava.
+	comTrava, err := c.autorizarExclusao(ctx, m, fura)
+	if err != nil {
+		return nil, err
+	}
 	morta := &Meta{B: bVersoes, K: chaveVersao(b, k, vid), V: versaoTroca(m.V), Vid: vid, Seq: m.seq(), Del: true, Mod: time.Now().UnixMilli()}
+	if comTrava {
+		if err := morta.porTrava(Trava{Apagada: true}); err != nil {
+			return nil, err
+		}
+	}
 	ehVigente := vig.vivo() && vig.versaoS3() == vid
 	if c.unico() {
+		somem := []*Meta{morta}
+		if comTrava {
+			reg, err := c.arm.meta(bTravas, morta.K)
+			if err != nil {
+				return nil, err
+			}
+			somem = append(somem, &Meta{B: bTravas, K: morta.K, V: proximaVersao(reg), Del: true})
+		}
 		if !ehVigente {
-			return m, c.arm.confirmar(morta)
+			return m, c.arm.confirmar(somem[0], somem[1:]...)
 		}
 		ant, err := c.versaoMaisNova(ctx, b, k, vid, vig.seq())
 		if err != nil {
 			return nil, err
 		}
 		// Na mesma transação: não há queda que deixe só metade feita.
-		return m, c.arm.confirmar(novoVigente(b, k, ant, versaoTroca(vig.V)), morta)
+		return m, c.arm.confirmar(novoVigente(b, k, ant, versaoTroca(vig.V)), somem...)
 	}
 	// Primeiro a anterior volta a ser a vigente, só depois esta some: uma
 	// queda no meio não deixa o objeto sem conteúdo.
@@ -366,6 +390,9 @@ func (c *Cluster) excluirVersao(ctx context.Context, b, k, vid string, cond func
 	}
 	if err := c.espalhar(ctx, morta, c.donos(b, k)); err != nil {
 		return nil, err
+	}
+	if comTrava { // só agora: com a exclusão na maioria, quem travar a encontra
+		c.esquecerTrava(ctx, morta.K, func(t *Trava) bool { return t.Apagada && t.Seq == morta.Seq })
 	}
 	// Outro servidor pode ter posto esta versão como vigente no meio do
 	// caminho. Se o vigente está de pé, basta: quem grava uma versão mais nova
@@ -806,10 +833,11 @@ func (s *Servidor) lerObjeto(ctx context.Context, b, k, vid string) (*Meta, erro
 }
 
 // apagarObjeto atende uma exclusão da API: sem vid, a exclusão comum; com vid,
-// a definitiva. Devolve o marcador criado ou a versão apagada, se houver.
-func (s *Servidor) apagarObjeto(ctx context.Context, balde, chave, vid string) (*Meta, error) {
+// a definitiva, com fura como em excluirVersaoFurando. Devolve o marcador
+// criado ou a versão apagada, se houver.
+func (s *Servidor) apagarObjeto(ctx context.Context, balde, chave, vid string, fura bool) (*Meta, error) {
 	if vid != "" {
-		return s.c.excluirVersao(ctx, balde, chave, vid, nil)
+		return s.c.excluirVersaoFurando(ctx, balde, chave, vid, fura, nil)
 	}
 	est, err := s.c.estadoVersoes(ctx, balde)
 	if err != nil {
@@ -825,12 +853,12 @@ func (s *Servidor) apagarObjeto(ctx context.Context, balde, chave, vid string) (
 	return m, nil
 }
 
-func (s *Servidor) apagarUm(w http.ResponseWriter, r *http.Request, balde, chave string) error {
+func (s *Servidor) apagarUm(w http.ResponseWriter, r *http.Request, balde, chave string, quem *Quem) error {
 	vid, err := versaoPedida(r.URL.Query())
 	if err != nil {
 		return err
 	}
-	m, err := s.apagarObjeto(r.Context(), balde, chave, vid)
+	m, err := s.apagarObjeto(r.Context(), balde, chave, vid, furaGovernanca(r, quem))
 	if err != nil {
 		return err
 	}
@@ -882,7 +910,14 @@ func (s *Servidor) gravarVersionamento(w http.ResponseWriter, r *http.Request, n
 			}
 		}
 	}
-	if err := s.mudarBalde(ctx, nome, func(b *Balde) { b.Versoes = x.Status }, nil, 0); err != nil {
+	err = s.mudarBaldeSe(ctx, nome, func(b *Balde) error {
+		if b.Trava != nil && x.Status != versAtivo {
+			return eTravaVersoes
+		}
+		b.Versoes = x.Status
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 	if !s.c.unico() {

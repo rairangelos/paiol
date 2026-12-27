@@ -55,6 +55,10 @@ type Cluster struct {
 	// versiona diz o estado do versionamento de um balde ("" = nunca ligado).
 	// Sem "agora", a resposta pode ter alguns segundos.
 	versiona func(ctx context.Context, balde string, agora bool) (string, error)
+	// regraTrava diz a trava de objetos de um balde (nil = desligada). A resposta
+	// pode ter alguns segundos.
+	regraTrava func(ctx context.Context, balde string) (*RegraTrava, error)
+	relogio    cache[[2]time.Time] // veja horaSegura
 }
 
 var errQuorum = errors.New("servidores insuficientes no ar para garantir a operação")
@@ -68,6 +72,7 @@ const vidaExclusao = 10 * 24 * time.Hour
 
 func novoCluster(urls []string, eu string, copias int, arm *Armazem, mestra []byte) *Cluster {
 	c := &Cluster{copias: copias, arm: arm, kek: derivar(mestra, "dados"), segredo: derivar(mestra, "interno"), reparo: make(chan struct{}, 1)}
+	c.relogio.ttl = 5 * time.Second
 	for _, u := range urls {
 		n := &No{url: u, local: u == eu}
 		if n.local {
@@ -561,6 +566,18 @@ func (c *Cluster) publicar(ctx context.Context, m *Meta, nos []*No, cond func(*M
 	est, err := c.estadoVersoes(ctx, m.B)
 	if err != nil {
 		return err
+	}
+	regra, err := c.regraDe(ctx, m.B)
+	if err != nil {
+		return err
+	}
+	if regra != nil {
+		est = versAtivo // com trava, o versionamento não é suspenso
+	}
+	if !m.Del && !interno(m.B) { // a trava nasce com o objeto, no mesmo registro
+		if err := regra.travarNovo(m); err != nil {
+			return err
+		}
 	}
 	if c.unico() {
 		t := c.trava(m.B, m.K)
@@ -1282,6 +1299,7 @@ type Estado struct {
 	Config      string `json:"config"`
 	Erro        string `json:"erro,omitempty"`
 	Versiona    bool   `json:"versiona"` // entende versionamento; falta em servidor desatualizado
+	Trava       bool   `json:"trava"`    // entende a trava de objetos
 }
 
 func (c *Cluster) config() string {
@@ -1300,7 +1318,7 @@ func (c *Cluster) estadoLocal() Estado {
 		e.Frios, e.FriosTam = c.arm.friosCache()
 		e.PoraoLivre, e.PoraoTotal = discoDe(c.arm.p.dir)
 	}
-	return Estado{Frios: e.Frios, FriosTam: e.FriosTam, PoraoLivre: e.PoraoLivre, PoraoTotal: e.PoraoTotal, Servidor: c.eu.url, NoAr: true, Livre: l, Total: t, Corrompidos: c.corrompidos.Load(), Perdidos: c.perdidos.Load(), Reparo: c.ultReparo.Load(), Distribuido: c.distribuido.Load(), Hora: time.Now().UnixMilli(), Config: c.config(), Versiona: true}
+	return Estado{Frios: e.Frios, FriosTam: e.FriosTam, PoraoLivre: e.PoraoLivre, PoraoTotal: e.PoraoTotal, Servidor: c.eu.url, NoAr: true, Livre: l, Total: t, Corrompidos: c.corrompidos.Load(), Perdidos: c.perdidos.Load(), Reparo: c.ultReparo.Load(), Distribuido: c.distribuido.Load(), Hora: time.Now().UnixMilli(), Config: c.config(), Versiona: true, Trava: true}
 }
 
 func (c *Cluster) estados(ctx context.Context) []Estado {
@@ -1463,6 +1481,12 @@ func (c *Cluster) reparar(ctx context.Context) (enviados int, completo bool) {
 				}
 				if ehErro(err, errVersaoApagada) {
 					continue // lá se sabe que esta versão foi apagada
+				}
+				if ehErro(err, errTravada) {
+					// Os donos têm outra, travada, que esta não pode trocar. Ela não
+					// segura a mudança de servidores, e fica aqui.
+					todos = false
+					continue
 				}
 				if errors.Is(err, errPerdido) {
 					if x, e := c.arm.meta(m.B, m.K); e == nil && x != nil && x.V == m.V {

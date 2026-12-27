@@ -3,7 +3,7 @@
     pip install boto3
     go build -o paiol . && python3 testes/invadir.py ./paiol
 """
-import hashlib, hmac, io, json, os, random, re, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.parse as up
+import base64, hashlib, hmac, io, json, os, random, re, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.parse as up
 import boto3
 from botocore.auth import S3SigV4Auth, S3SigV4QueryAuth
 from botocore.awsrequest import AWSRequest
@@ -190,6 +190,53 @@ try:
     r = como(LER, "GET", "/fotos/a?tagging")
     resiste(b"SEGREDO-ETIQ" in r and st(r) == 200 and b"a" * 100 in como(LER, "GET", "/fotos/a") and vivo(), "etiquetas e arquivo continuam os mesmos")
 
+    print("\n== Trava de objetos")
+    s.create_bucket(Bucket="cofre", ObjectLockEnabledForBucket=True)
+    ESCC, LERC = chave("cofre", "escrita"), chave("cofre", "leitura")
+    F = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 86400)); F0 = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
+    tv = s.put_object(Bucket="cofre", Key="comp", Body=b"TRAVADO-C", ObjectLockMode="COMPLIANCE", ObjectLockRetainUntilDate=F)["VersionId"]
+    gv = s.put_object(Bucket="cofre", Key="gov", Body=b"TRAVADO-G", ObjectLockMode="GOVERNANCE", ObjectLockRetainUntilDate=F)["VersionId"]
+    hv = s.put_object(Bucket="cofre", Key="guarda", Body=b"TRAVADO-H", ObjectLockLegalHoldStatus="ON")["VersionId"]
+    TR = {"comp": (tv, b"TRAVADO-C"), "gov": (gv, b"TRAVADO-G"), "guarda": (hv, b"TRAVADO-H")}; FURA = {"X-Amz-Bypass-Governance-Retention": "true"}
+    inteiros = lambda: all(d in como(RAIZ, "GET", f"/cofre/{k}?versionId={x}") for k, (x, d) in TR.items())
+    md5 = lambda x: {"Content-Md5": base64.b64encode(hashlib.md5(x).digest()).decode()}
+    def poe(q, c, x, cab=None): return como(q, "PUT", c, x, {**md5(x), **(cab or {})})
+    RT = lambda m, d: f"<Retention><Mode>{m}</Mode><RetainUntilDate>{d}</RetainUntilDate></Retention>".encode()
+    HO = lambda x: f"<LegalHold><Status>{x}</Status></LegalHold>".encode()
+    resiste(inteiros(), "(controle) os travados estão lá")
+    passou = [(k, i) for k, (x, _) in TR.items() for i, (q, cab) in enumerate([(ESCC, {}), (ESCC, FURA), (LERC, FURA), (ESC, FURA), (RAIZ, {})] + ([(RAIZ, FURA)] if k != "gov" else []))
+              for r in (como(q, "DELETE", f"/cofre/{k}?versionId={x}", b"", cab), como(q, "POST", "/cofre?delete", f"<Delete><Object><Key>{k}</Key><VersionId>{x}</VersionId></Object></Delete>".encode(), cab)) if st(r) != 403 and b"AccessDenied" not in r]
+    resiste(not passou and inteiros(), f"apagar versão travada, um a um ou em lote, com todas as chaves {passou}")
+    resiste(st(pedir("DELETE", link("DELETE", f"/cofre/gov?versionId={gv}", ESCC) + "&x-amz-bypass-governance-retention=true")) == 403 and st(pedir("DELETE", link("DELETE", f"/cofre/gov?versionId={gv}&x-amz-bypass-governance-retention=true", ESCC))) == 403 and st(pedir("DELETE", link("DELETE", f"/cofre/gov?versionId={gv}"), FURA)) == 403, "link assinado tentando passar por cima da retenção")
+    cs = [(k, x, cab, q) for k, m in (("comp", "COMPLIANCE"), ("gov", "GOVERNANCE")) for q in (ESCC, RAIZ) for cab in ({}, FURA) if not (k == "gov" and q == RAIZ and cab) for x in (RT(m, F0), RT("GOVERNANCE" if k == "comp" else "COMPLIANCE", F), b"<Retention/>")]
+    passou = [(k, x) for k, x, cab, q in cs for v2 in ("", f"&versionId={TR[k][0]}") if st(poe(q, f"/cofre/{k}?retention{v2}", x, cab)) != 403]
+    resiste(not passou, f"encurtar, trocar ou tirar a retenção {passou[:2]}")
+    ruins = [RT("COMPLIANCE", x) for x in ("0001-01-01T00:00:00Z", "9999999-01-01T00:00:00Z", "", "-1", "2099-01-01", "1e9")] + [RT("", F), RT("compliance", F), b"<Retention><Mode>COMPLIANCE</Mode></Retention>", b"", b"<Retention>" + b"<a>" * 5000, ha + b"<Retention>&j;</Retention>", RT("COMPLIANCE", F).replace(b"</Retention>", b"<Outro/></Retention>"), b"<LegalHold><Status>OFF</Status></LegalHold>"]
+    passou = [x for x in ruins for k in ("comp", "gov") if st(poe(ESCC, f"/cofre/{k}?retention", x)) not in (400, 403)] + [x for x in (HO("on"), HO(""), HO("OFF\x00"), b"<LegalHold/>", b"", RT("GOVERNANCE", F)) if st(poe(ESCC, "/cofre/guarda?legal-hold", x)) != 400]
+    resiste(not passou, f"XML de trava malicioso {passou[:2]}")
+    resiste(st(como(ESCC, "PUT", "/cofre/guarda?legal-hold", HO("OFF"))) == 400 and st(como(ESCC, "PUT", "/cofre/guarda?legal-hold", HO("OFF"), md5(b"x"))) == 400, "tirar a guarda sem soma ou com soma errada")
+    x = b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>"
+    cfg = b"<ObjectLockConfiguration><ObjectLockEnabled>%s</ObjectLockEnabled></ObjectLockConfiguration>"
+    resiste(st(como(RAIZ, "PUT", "/cofre?versioning", x)) == 409 and st(poe(RAIZ, "/cofre?object-lock", cfg % b"Disabled")) == 400 and st(como(RAIZ, "DELETE", "/cofre?object-lock")) == 501, "desligar a trava ou o versionamento, como administrador")
+    resiste(all(st(poe(q, "/cofre?object-lock", cfg % b"Enabled")) == 403 for q in (ESCC, LERC, ESC)) and st(como(ESCC, "PUT", "/cofre-novo", b"", {"X-Amz-Bucket-Object-Lock-Enabled": "true"})) == 403, "mudar a trava do balde sem ser administrador")
+    resiste(st(como(RAIZ, "DELETE", "/cofre")) == 409 and "vazio" in cli("balde", "remover", "cofre"), "remover o balde inteiro, como administrador")
+    cam = [f"/cofre/{k}?{o}" for k in ("comp", "naoexiste") for o in ("retention", "legal-hold", f"retention&versionId={tv}")] + ["/cofre?object-lock", "/naoexiste/x?retention"]
+    resiste(all(st(r) == 403 and b"COMPLIANCE" not in r for c in cam for r in (pedir("GET", c), como(ESC, "GET", c), pedir("PUT", c, None, HO("OFF")), poe(ESC, c, HO("OFF")))), "ver ou mudar travas sem alcançar o balde, exista ou não")
+    resiste(all(st(poe(LERC, f"/cofre/{k}?{o}", y)) == 403 for k in TR for o, y in (("legal-hold", HO("OFF")), ("retention", RT("COMPLIANCE", F)))), "chave de leitura mudando travas")
+    como(ESCC, "PUT", "/cofre/comp", b"por cima"); como(ESCC, "DELETE", "/cofre/comp"); como(ESCC, "PUT", "/cofre/comp?tagging", E([("a", "b")]))
+    como(ESCC, "PUT", f"/cofre/comp?versionId={tv}", b"por cima"); como(ESCC, "PUT", f"/cofre/comp?tagging&versionId={tv}", E([("a", "b")])); como(ESCC, "PUT", "/cofre/comp", b"", {"X-Amz-Copy-Source": f"/cofre/comp?versionId={tv}", "X-Amz-Metadata-Directive": "REPLACE"})
+    resiste(inteiros() and st(como(RAIZ, "DELETE", f"/cofre/comp?versionId={tv}", b"", FURA)) == 403, "sobrescrever, apagar, etiquetar e copiar por cima do travado")
+    passou = [c for c in ({"X-Amz-Object-Lock-Mode": "COMPLIANCE"}, {"X-Amz-Object-Lock-Mode": "X", "X-Amz-Object-Lock-Retain-Until-Date": F}, {"X-Amz-Object-Lock-Legal-Hold": "SIM"}, {"X-Amz-Object-Lock-Mode": "COMPLIANCE", "X-Amz-Object-Lock-Retain-Until-Date": "ontem"}, {"X-Amz-Object-Lock-Legal-Hold": "ON"}) if st(como(ESCC, "PUT", "/cofre/ruim", b"x", c)) != 400]
+    resiste(not passou and st(como(ESC, "PUT", "/fotos/ruim", b"x", {**md5(b"x"), "X-Amz-Object-Lock-Legal-Hold": "ON"})) == 400 and st(como(ESCC, "GET", "/cofre/ruim")) == 404, f"trava malfeita no envio não vira arquivo sem trava {passou[:2]}")
+    fim = []
+    def ataca(i):
+        for j in range(15):
+            como((ESCC, RAIZ)[i % 2], "DELETE", f"/cofre/comp?versionId={tv}", b"", FURA); poe(ESCC, f"/cofre/comp?retention&versionId={tv}", RT("COMPLIANCE", F0), FURA)
+            como(ESCC, "PUT", f"/cofre/comp?tagging&versionId={tv}", E([("i", str(j))])); fim.append(st(poe(ESCC, f"/cofre/guarda?legal-hold&versionId={hv}", HO("ON"))))
+    ts = [threading.Thread(target=ataca, args=(i,)) for i in range(6)]; [t.start() for t in ts]; [t.join() for t in ts]
+    r = como(RAIZ, "GET", f"/cofre/comp?retention&versionId={tv}")
+    resiste(inteiros() and F[:-1].encode() in r and b"COMPLIANCE" in r and 200 in fim, "90 rodadas de ataque simultâneo a uma retenção")
+
     print("\n== Injeção")
     c = "/fotos/a?response-content-disposition=" + up.quote("x\r\nSet-Cookie: roubo=1\r\n\r\n<script>")
     r = pedir("GET", link("GET", c))
@@ -273,6 +320,13 @@ try:
     for i in ("../../../../etc/passwd", "..%2f..%2findice.db", "a" * 31 + "/", "A" * 32):
         if st(interno("GET", "/i/blob/" + i)) == 200: resiste(False, "leitura de arquivo do sistema: " + i)
     resiste(True, "ler arquivos do sistema por ID de conteúdo")
+    for porta in (PI, PI2):
+        k = f"cofre\0comp\0{tv}"; sq = ~int(tv[:16], 16) & (1 << 64) - 1
+        morta = json.dumps({"b": "_versoes", "k": k, "v": "99999999999999999999-aa", "vid": tv, "seq": sq, "del": True, "mod": 1}).encode()
+        sha = hashlib.sha256(morta).hexdigest(); ts = str(int(time.time())); a = hmac.new(seg, f"POST\n/i/confirmar\n{ts}\n{sha}".encode(), hashlib.sha256).hexdigest()
+        r = pedir("POST", "/i/confirmar", {"X-Paiol-Hora": ts, "X-Paiol-Corpo": sha, "X-Paiol-Assinatura": a}, morta, porta=porta)
+        if st(r) == 200 and not inteiros(): resiste(False, "exclusão de servidor desatualizado")
+    resiste(inteiros(), "servidor desatualizado mandando apagar um travado")
     r = interno("GET", "/i/estado")
     resiste(b"X-Paiol-Assinatura" in r, "respostas entre servidores também são assinadas")
 

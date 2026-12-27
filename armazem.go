@@ -38,7 +38,9 @@ type Meta struct {
 	Envio string            `json:"envio,omitempty"`
 	Etiq  map[string]string `json:"etiq,omitempty"` // etiquetas; nunca altere o mapa, troque-o
 	Mod   int64             `json:"mod"`            // ms
-	Dados json.RawMessage   `json:"dados,omitempty"`
+	// Dados é o item interno. Em objeto, a trava com que nasceu (trava.go): um
+	// servidor desatualizado repassa este campo, e perderia um novo.
+	Dados json.RawMessage `json:"dados,omitempty"`
 	// Versionamento (versoes.go). Ausentes nos objetos gravados sem ele.
 	Vid   string `json:"vid,omitempty"`   // id da versão; "null" = gravado com o versionamento suspenso
 	Seq   int64  `json:"seq,omitempty"`   // ordem de criação entre as versões, em nanossegundos
@@ -163,13 +165,10 @@ func (a *Armazem) confirmar(m *Meta, junto ...*Meta) error {
 	for _, id := range apagar {
 		a.apagarBlob(id)
 	}
-	if recusado {
-		return errVersaoApagada
-	}
-	return nil
+	return recusado
 }
 
-func (a *Armazem) confirmarIndice(ms []*Meta) (apagar []string, recusado bool, err error) {
+func (a *Armazem) confirmarIndice(ms []*Meta) (apagar []string, recusado, err error) {
 	m := ms[0]
 	if m.Blob != "" {
 		// Da conferência do arquivo até o registro, ninguém pode apagá-lo.
@@ -178,22 +177,25 @@ func (a *Armazem) confirmarIndice(ms []*Meta) (apagar []string, recusado bool, e
 		defer t.RUnlock()
 		p, _, err := a.achar(m.Blob)
 		if errors.Is(err, errIDInvalido) {
-			return nil, false, err
+			return nil, nil, err
 		}
 		st, err := os.Stat(p)
 		if err != nil || st.Size() != tamCifrado(m.Tam) {
-			return nil, false, errSemBlob
+			return nil, nil, errSemBlob
 		}
 	}
 	err = a.db.Batch(func(tx *bolt.Tx) error {
-		apagar, recusado = nil, false
+		apagar, recusado = nil, nil
 		var mexidos []*Meta
 		for _, x := range ms {
 			l, rec, err := a.aplicar(tx, x)
 			if err != nil {
 				return err
 			}
-			mexidos, recusado = append(mexidos, l...), recusado || rec
+			mexidos = append(mexidos, l...)
+			if rec != nil {
+				recusado = rec
+			}
 		}
 		for _, x := range mexidos {
 			sobra, err := acertarDono(tx, x)
@@ -216,23 +218,32 @@ func (a *Armazem) confirmarIndice(ms []*Meta) (apagar []string, recusado bool, e
 }
 
 // aplicar põe um registro no índice e devolve os que mudaram, cujo conteúdo
-// pode ter trocado de dono.
-func (a *Armazem) aplicar(tx *bolt.Tx, m *Meta) (mexidos []*Meta, recusado bool, err error) {
+// pode ter trocado de dono. recusado é o motivo de ele não ter entrado.
+func (a *Armazem) aplicar(tx *bolt.Tx, m *Meta) (mexidos []*Meta, recusado, err error) {
+	if m.B == bTravas {
+		_, _, err := a.trocarRegistro(tx, m)
+		return nil, nil, err
+	}
 	b, k := origem(m.B, m.K)
 	mexidos = []*Meta{m}
+	if err := a.conferirTrava(tx, m); errors.Is(err, errTravada) {
+		return mexidos, err, nil
+	} else if err != nil {
+		return nil, nil, err
+	}
 	if m.B != bVersoes && !m.Del && !interno(b) {
 		// Uma versão apagada de vez não volta como vigente.
 		x, err := lerIdx(tx, chaveIdx(bVersoes, chaveVersao(b, k, m.versaoS3())))
 		if err != nil {
-			return nil, false, err
+			return nil, nil, err
 		}
 		if x != nil && x.Del && m.seq() <= x.Seq {
-			return mexidos, true, nil
+			return mexidos, errVersaoApagada, nil
 		}
 	}
 	x, entrou, err := a.trocarRegistro(tx, m)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
 	mexidos = append(mexidos, x)
 	// Quem gravou por cima pode não ter visto o objeto de antes do versionamento
@@ -243,7 +254,7 @@ func (a *Armazem) aplicar(tx *bolt.Tx, m *Meta) (mexidos []*Meta, recusado bool,
 	}
 	if m.viraNula(x) || x.viraNula(m) {
 		if x, _, err = a.trocarRegistro(tx, antigo.comoVersao()); err != nil {
-			return nil, false, err
+			return nil, nil, err
 		}
 		mexidos = append(mexidos, x)
 	}
@@ -251,7 +262,7 @@ func (a *Armazem) aplicar(tx *bolt.Tx, m *Meta) (mexidos []*Meta, recusado bool,
 		// Mesmo com o vigente já mais novo, a versão entra: de duas gravações
 		// simultâneas, nenhuma se perde.
 		if x, _, err = a.trocarRegistro(tx, m.comoVersao()); err != nil {
-			return nil, false, err
+			return nil, nil, err
 		}
 		mexidos = append(mexidos, x)
 	}
@@ -259,16 +270,16 @@ func (a *Armazem) aplicar(tx *bolt.Tx, m *Meta) (mexidos []*Meta, recusado bool,
 		// Este servidor perdeu a troca do vigente; acertarVigente traz o novo.
 		id := chaveIdx(b, k)
 		if x, err = lerIdx(tx, id); err != nil {
-			return nil, false, err
+			return nil, nil, err
 		}
 		if x.vivo() && x.versaoS3() == m.Vid && x.seq() <= m.Seq {
 			if err := tx.Bucket(bktMeta).Delete(id); err != nil {
-				return nil, false, err
+				return nil, nil, err
 			}
 			mexidos = append(mexidos, x)
 		}
 	}
-	return mexidos, false, nil
+	return mexidos, nil, nil
 }
 
 // respPromessa diz se o servidor aceitou a rodada V. Se não, V é a que ele já

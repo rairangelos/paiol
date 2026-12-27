@@ -158,7 +158,7 @@ func (x *caos) passo(n *noTeste, r *rand.Rand, id string, dono, donos int) {
 		o.tentou = true
 		o.vezes++
 		x.mu.Unlock()
-		m, err := n.apagarObjeto(ctx, "bal", o.k, o.vid)
+		m, err := n.apagarObjeto(ctx, "bal", o.k, o.vid, false)
 		x.mu.Lock()
 		so := o.vezes == 1
 		o.apagou = o.apagou || err == nil
@@ -174,7 +174,7 @@ func (x *caos) passo(n *noTeste, r *rand.Rand, id string, dono, donos int) {
 			x.mu.Unlock()
 		}
 	case 4: // só esconde
-		n.apagarObjeto(ctx, "bal", o.k, "")
+		n.apagarObjeto(ctx, "bal", o.k, "", false)
 	case 5, 6:
 		k := r.Intn(12/donos)*donos + dono
 		x.passoSolto(n, fmt.Sprint("s", k), id, r.Intn(3) == 0)

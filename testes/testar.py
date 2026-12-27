@@ -3,7 +3,7 @@
     pip install boto3
     go build -o paiol . && python3 testes/testar.py ./paiol
 """
-import hashlib, io, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+import datetime, hashlib, io, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
@@ -454,6 +454,135 @@ def cedo(cs, n):
     cs[1].delete_object(Bucket="nuvem", Key="cedo")
 
 
+def daqui(**d): return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0) + datetime.timedelta(**d)
+
+
+def trava(s, base):
+    ligar(0, 1)
+    B, N = "arquivo-morto", "AccessDenied"; s.create_bucket(Bucket=B, ObjectLockEnabledForBucket=True)
+    conf = lambda b=B, c=s: c.get_object_lock_configuration(Bucket=b)["ObjectLockConfiguration"]
+    certo(conf() == {"ObjectLockEnabled": "Enabled"} and s.get_bucket_versioning(Bucket=B)["Status"] == "Enabled", "criar balde com trava já liga o versionamento")
+    certo(erro(lambda: s.put_bucket_versioning(Bucket=B, VersioningConfiguration={"Status": "Suspended"}), "InvalidBucketState"), "balde com trava não suspende o versionamento")
+    regra = lambda b=B, c=s, **r: c.put_object_lock_configuration(Bucket=b, ObjectLockConfiguration={"ObjectLockEnabled": "Enabled", **({"Rule": {"DefaultRetention": r}} if r else {})})
+    s.create_bucket(Bucket="comum")
+    certo(erro(lambda: conf("comum"), "ObjectLockConfigurationNotFoundError") and erro(lambda: regra("comum"), "InvalidBucketState"), "ligar a trava exige versionamento")
+    s.put_object(Bucket="comum", Key="velho", Body=b"velho"); s.put_bucket_versioning(Bucket="comum", VersioningConfiguration={"Status": "Enabled"})
+    certo(erro(lambda: s.get_object_retention(Bucket="comum", Key="velho"), "InvalidRequest") and erro(lambda: s.put_object_legal_hold(Bucket="comum", Key="velho", LegalHold={"Status": "ON"}), "InvalidRequest") and erro(lambda: s.put_object(Bucket="comum", Key="n", Body=b"", ObjectLockLegalHoldStatus="ON"), "InvalidRequest") and erro(lambda: s.create_multipart_upload(Bucket="comum", Key="n", ObjectLockLegalHoldStatus="ON"), "InvalidRequest"), "pedir trava em balde sem ela dá erro")
+    regra("comum"); s.put_object_legal_hold(Bucket="comum", Key="velho", LegalHold={"Status": "ON"}); s.put_object(Bucket="comum", Key="velho", Body=b"novo")
+    certo(erro(lambda: s.delete_object(Bucket="comum", Key="velho", VersionId="null"), N) and s.get_object(Bucket="comum", Key="velho", VersionId="null")["Body"].read() == b"velho", "ligar em balde existente e travar arquivo de antes")
+
+    poe = lambda k, d=b"x", c=s, **a: c.put_object(Bucket=B, Key=k, Body=d, **a)["VersionId"]
+    ret = lambda k, m, d, c=s, **a: c.put_object_retention(Bucket=B, Key=k, Retention={"Mode": m, "RetainUntilDate": d} if m else {}, **a)
+    ver = lambda k, c=s, **a: (lambda r: (r["Mode"], r["RetainUntilDate"]))(c.get_object_retention(Bucket=B, Key=k, **a)["Retention"])
+    hold = lambda k, st, c=s, **a: c.put_object_legal_hold(Bucket=B, Key=k, LegalHold={"Status": st}, **a)
+    apaga = lambda k, v, c=s, **a: c.delete_object(Bucket=B, Key=k, VersionId=v, **a)
+    G, C, F = "GOVERNANCE", "COMPLIANCE", {"BypassGovernanceRetention": True}; d1, d2, d3 = daqui(days=1), daqui(days=2), daqui(days=3)
+    v = poe("livre")
+    certo(erro(lambda: ver("livre"), "NoSuchObjectLockConfiguration") and erro(lambda: s.get_object_legal_hold(Bucket=B, Key="livre"), "NoSuchObjectLockConfiguration") and "ObjectLockMode" not in s.head_object(Bucket=B, Key="livre"), "arquivo sem trava")
+    certo(erro(lambda: ver("nao-ha"), "NoSuchKey") and erro(lambda: ver("livre", VersionId="f" * 32), "NoSuchVersion") and erro(lambda: hold("livre", "ON", VersionId="f" * 32), "NoSuchVersion"), "trava de arquivo ou versão que não existe")
+    apaga("livre", v)
+    v = poe("gov", b"g"); ret("gov", G, d2)
+    h = s.head_object(Bucket=B, Key="gov"); g = s.get_object(Bucket=B, Key="gov")
+    certo(ver("gov") == (G, d2) == ver("gov", VersionId=v) and all((x["ObjectLockMode"], x["ObjectLockRetainUntilDate"]) == (G, d2) for x in (h, g)), "retenção aparece na consulta e no download")
+    certo(erro(lambda: apaga("gov", v), N) and erro(lambda: ret("gov", G, d1), N) and erro(lambda: ret("gov", None, None), N) and erro(lambda: ret("gov", C, d3), N) and ver("gov") == (G, d2), "GOVERNANCE: não apaga, encurta, tira nem troca")
+    ret("gov", G, d3); certo(ver("gov") == (G, d3), "GOVERNANCE: estender pode")
+    ret("gov", G, d1, **F); certo(ver("gov") == (G, d1), "GOVERNANCE: o administrador encurta pedindo")
+    ret("gov", None, None, **F); certo(erro(lambda: ver("gov"), "NoSuchObjectLockConfiguration"), "GOVERNANCE: o administrador tira pedindo")
+    ret("gov", G, d1); apaga("gov", v, **F); certo(erro(lambda: s.get_object(Bucket=B, Key="gov"), "NoSuchKey"), "GOVERNANCE: o administrador apaga pedindo")
+    v = poe("comp", b"c", ObjectLockMode=C, ObjectLockRetainUntilDate=d2)
+    certo(ver("comp") == (C, d2) and all(erro(f, N) for a in ({}, F) for f in (lambda: apaga("comp", v, **a), lambda: ret("comp", C, d1, **a), lambda: ret("comp", G, d3, **a), lambda: ret("comp", None, None, **a))), "COMPLIANCE: nem o administrador apaga, encurta, troca ou tira")
+    ret("comp", C, d3); certo(ver("comp") == (C, d3), "COMPLIANCE: estender pode")
+    v2 = poe("comp", b"c2"); mk = s.delete_object(Bucket=B, Key="comp")
+    certo(mk["DeleteMarker"] and erro(lambda: s.get_object(Bucket=B, Key="comp"), "NoSuchKey") and s.get_object(Bucket=B, Key="comp", VersionId=v)["Body"].read() == b"c", "travado: sobrescrever e apagar só escondem")
+    certo(erro(lambda: ver("comp"), "NoSuchKey") and erro(lambda: ver("comp", VersionId=mk["VersionId"]), "MethodNotAllowed") and erro(lambda: hold("comp", "ON", VersionId=mk["VersionId"]), "MethodNotAllowed"), "marcador não tem trava")
+    r = s.delete_objects(Bucket=B, Delete={"Objects": [{"Key": "comp", "VersionId": x} for x in (v, v2, mk["VersionId"])]}, **F)
+    certo([(e["VersionId"], e["Code"]) for e in r["Errors"]] == [(v, N)] and len(r["Deleted"]) == 2 and s.get_object(Bucket=B, Key="comp")["Body"].read() == b"c", "apagar vários: só a travada fica")
+    v = poe("guarda", ObjectLockLegalHoldStatus="ON")
+    certo(s.get_object_legal_hold(Bucket=B, Key="guarda")["LegalHold"]["Status"] == "ON" == s.head_object(Bucket=B, Key="guarda")["ObjectLockLegalHoldStatus"] and erro(lambda: apaga("guarda", v, **F), N), "guarda legal impede apagar")
+    ret("guarda", G, d1); hold("guarda", "OFF")
+    certo(erro(lambda: apaga("guarda", v), N) and s.get_object_legal_hold(Bucket=B, Key="guarda")["LegalHold"]["Status"] == "OFF", "guarda legal e retenção são independentes"); apaga("guarda", v, **F)
+    ruins = [(lambda: ret("comp", C, daqui(days=-1)), "InvalidArgument"), (lambda: ret("comp", "OUTRO", d1), "MalformedXML"), (lambda: hold("comp", "TALVEZ"), "MalformedXML"), (lambda: poe("r", ObjectLockMode=C), "InvalidArgument"), (lambda: poe("r", ObjectLockRetainUntilDate=d1), "InvalidArgument"), (lambda: poe("r", ObjectLockMode=C, ObjectLockRetainUntilDate=daqui(days=-1)), "InvalidArgument"),
+             (lambda: regra(Mode=C, Days=0), "InvalidRetentionPeriod"), (lambda: regra(Mode=C, Days=1, Years=1), "MalformedXML"), (lambda: regra(Mode="X", Days=1), "MalformedXML")]
+    certo(all(erro(f, c) for f, c in ruins) and conf() == {"ObjectLockEnabled": "Enabled"} and erro(lambda: s.head_object(Bucket=B, Key="r"), "404"), "trava inválida é recusada, e nada é gravado")
+    url = s.generate_presigned_url("put_object", Params={"Bucket": B, "Key": "semsoma", "ObjectLockLegalHoldStatus": "ON"}, ExpiresIn=60)
+    certo(http(url, "PUT", b"x", **{"x-amz-object-lock-legal-hold": "ON"})[0] in (400, 403) and erro(lambda: s.head_object(Bucket=B, Key="semsoma"), "404"), "envio com trava sem soma de verificação é recusado")
+
+    regra(Mode=G, Days=5); certo(conf()["Rule"] == {"DefaultRetention": {"Mode": G, "Days": 5}}, "regra padrão do balde")
+    poe("p1"); poe("p2", ObjectLockMode=C, ObjectLockRetainUntilDate=daqui(seconds=3)); h = s.head_object(Bucket=B, Key="p1")
+    certo(ver("p1")[0] == G and abs(ver("p1")[1] - h["LastModified"] - datetime.timedelta(days=5)).total_seconds() < 2 and ver("p2")[0] == C and ver("comp") == (C, d3), "regra padrão vale para gravações novas, e a pedida vence a padrão")
+    s.copy_object(Bucket=B, Key="copia", CopySource={"Bucket": B, "Key": "comp"}); s.copy_object(Bucket=B, Key="copia2", CopySource={"Bucket": B, "Key": "comp"}, ObjectLockMode=C, ObjectLockRetainUntilDate=d1, MetadataDirective="REPLACE"); s.copy_object(Bucket="comum", Key="copia", CopySource={"Bucket": B, "Key": "comp"})
+    certo(ver("copia")[0] == G and ver("copia2") == (C, d1) and erro(lambda: s.get_object_retention(Bucket="comum", Key="copia"), "NoSuchObjectLockConfiguration"), "cópia não herda a trava da origem")
+    def partes(k, **a):
+        u = s.create_multipart_upload(Bucket=B, Key=k, **a)["UploadId"]; e = s.upload_part(Bucket=B, Key=k, UploadId=u, PartNumber=1, Body=b"1")["ETag"]
+        return s.complete_multipart_upload(Bucket=B, Key=k, UploadId=u, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": e}]})["VersionId"]
+    m1, m2 = partes("mp1"), partes("mp2", ObjectLockMode=C, ObjectLockRetainUntilDate=d2, ObjectLockLegalHoldStatus="ON")
+    certo(ver("mp1")[0] == G and ver("mp2") == (C, d2) and s.head_object(Bucket=B, Key="mp2")["ObjectLockLegalHoldStatus"] == "ON" and erro(lambda: apaga("mp1", m1), N) and erro(lambda: apaga("mp2", m2, **F), N), "envio em partes com trava")
+    s.put_object_tagging(Bucket=B, Key="mp2", Tagging=conj({"a": "b"})); certo(ver("mp2") == (C, d2) and tags(s, "mp2", B) == {"a": "b"}, "etiquetar um travado não mexe na trava")
+    v = s.head_object(Bucket=B, Key="p2")["VersionId"]; certo(erro(lambda: apaga("p2", v, **F), N), "ainda no prazo"); time.sleep(3.2)
+    apaga("p2", v); certo(erro(lambda: s.head_object(Bucket=B, Key="p2"), "404"), "vencido o prazo, pode apagar")
+    regra(); certo("Rule" not in conf(), "tirar a regra padrão mantém a trava ligada")
+
+    def ch(nivel):
+        r = cli("chave", "criar", "--nome", "t", "--baldes", B, "--nivel", nivel)
+        return cliente(ak=re.search(r"Acesso:\s+(\S+)", r)[1], sk=re.search(r"Segredo:\s+(\S+)", r)[1])
+    l, e = ch("leitura"), ch("escrita")
+    certo(ver("comp", l) == (C, d3) and erro(lambda: ret("comp", C, daqui(days=9), l), N) and erro(lambda: hold("comp", "ON", l), N), "chave de leitura só vê a trava")
+    v = poe("app", c=e); ret("app", G, d2, e); hold("app", "ON", e); hold("app", "OFF", e)
+    certo(ver("app", e) == (G, d2), "chave de escrita trava")
+    certo(erro(lambda: apaga("app", v, e, **F), N) and erro(lambda: ret("app", G, d1, e, **F), N) and [x["Code"] for x in e.delete_objects(Bucket=B, Delete={"Objects": [{"Key": "app", "VersionId": v}]}, **F)["Errors"]] == [N], "chave de escrita não passa por cima de GOVERNANCE")
+    certo(erro(lambda: regra(c=e), N) and erro(lambda: regra(c=l), N) and conf(c=l), "só o administrador muda a trava do balde")
+    cli("balde", "publico", B); st, _, hd = http(f"{base}/{B}/comp"); cli("balde", "privado", B)
+    certo(st == 200 and not [k for k in hd if "lock" in k.lower()], "balde público não revela a trava")
+    boto3.resource("s3", endpoint_url=base, aws_access_key_id=RAIZ, aws_secret_access_key=SEG, region_name="us-east-1").Bucket(B).object_versions.delete()
+    certo(erro(lambda: s.delete_bucket(Bucket=B), "BucketNotEmpty") and "vazio" in cli("balde", "remover", B) and s.get_object(Bucket=B, Key="comp")["Body"].read() == b"c", "balde com versões travadas não é removido")
+    matar(0, 1); ligar(0, 1)
+    certo(ver("comp") == (C, d3) and ver("mp2") == (C, d2) and erro(lambda: apaga("mp2", m2, **F), N), "travas sobrevivem a queda brusca")
+    matar(0, 1, signal.SIGTERM)
+
+
+def travas(c, B):
+    """Tudo o que está travado: {(chave, versão): (conteúdo, modo, data, guarda)}, conferindo que não apaga."""
+    r = {}
+    for k, v, _, m in ids(c, B):
+        if m: continue
+        g = c.get_object(Bucket=B, Key=k, VersionId=v)
+        r[k, v] = (g["Body"].read(), g.get("ObjectLockMode"), g.get("ObjectLockRetainUntilDate"), g.get("ObjectLockLegalHoldStatus"))
+        if g.get("ObjectLockMode") == "COMPLIANCE" or g.get("ObjectLockLegalHoldStatus") == "ON":
+            if not erro(lambda: c.delete_object(Bucket=B, Key=k, VersionId=v, BypassGovernanceRetention=True), "AccessDenied"): return "apagou " + k
+    return r
+
+
+def trava_cluster(cs, n):
+    ligar(0, n); time.sleep(3.5); B, C = "cofre", "COMPLIANCE"; d1, d2 = daqui(days=1), daqui(days=2)
+    regra = lambda **r: cs[1].put_object_lock_configuration(Bucket=B, ObjectLockConfiguration={"ObjectLockEnabled": "Enabled", "Rule": {"DefaultRetention": r}})
+    matar(3, n); certo(erro(lambda: regra(Mode=C, Days=1), "ServiceUnavailable"), "ligar a trava exige todos os servidores no ar")
+    ligar(3, n); time.sleep(3.5); regra(Mode=C, Days=1)
+    vs = {i: cs[i % 4].put_object(Bucket=B, Key=f"t{i}", Body=str(i).encode())["VersionId"] for i in range(12)}
+    certo(all(cs[(i + 1) % 4].get_object_retention(Bucket=B, Key=f"t{i}")["Retention"]["Mode"] == C for i in vs), "cluster: a regra padrão vale em todos os servidores")
+    for _ in range(30):  # travar o de antes do versionamento pede os donos em dia
+        try: cs[2].put_object_legal_hold(Bucket=B, Key="k7", VersionId="null", LegalHold={"Status": "ON"}); break
+        except ClientError: time.sleep(1)
+    matar(2, n)
+    for i in vs: cs[(i % 2) * 3].put_object_retention(Bucket=B, Key=f"t{i}", Retention={"Mode": C, "RetainUntilDate": d2})
+    # etiquetar, encurtar, estender e apagar ao mesmo tempo, por servidores diferentes
+    d3, erros = daqui(days=3), []
+    def tenta(f, pode):
+        try: f(); pode or erros.append("passou")
+        except ClientError as e: e.response["Error"]["Code"] in ("AccessDenied", "ServiceUnavailable") or erros.append(str(e))
+    ts = []
+    for i, v in vs.items():
+        for j, (f, pode) in enumerate([(lambda c, k, v: c.put_object_tagging(Bucket=B, Key=k, VersionId=v, Tagging=conj({"a": "1"})), True), (lambda c, k, v: c.put_object_retention(Bucket=B, Key=k, VersionId=v, Retention={"Mode": C, "RetainUntilDate": d1}, BypassGovernanceRetention=True), False),
+                                       (lambda c, k, v: c.put_object_retention(Bucket=B, Key=k, VersionId=v, Retention={"Mode": C, "RetainUntilDate": d3}), True), (lambda c, k, v: c.delete_object(Bucket=B, Key=k, VersionId=v, BypassGovernanceRetention=True), False)]):
+            ts.append(threading.Thread(target=tenta, args=(lambda f=f, c=cs[(0, 1, 3)[(i + j) % 3]], k=f"t{i}", v=v: f(c, k, v), pode)))
+    [t.start() for t in ts]; [t.join() for t in ts]
+    r = travas(cs[0], B)
+    certo(not erros and all(r[f"t{i}", v][:2] == (str(i).encode(), C) and r[f"t{i}", v][2] in (d2, d3) for i, v in vs.items()), f"cluster: ninguém encurta nem apaga travados, nem ao mesmo tempo {erros[:2]}")
+    certo(r["k7", "null"][0] == b"antigo k7" and r["k7", "null"][3] == "ON", "cluster: arquivo de antes do versionamento travado")
+    ligar(2, n); q = []
+    while len(q) < 6 or len(set(q[-6:])) > 1: time.sleep(1); q.append(sum(len(blobs(i, n)) for i in range(n)))
+    matar(0, n); certo(travas(cs[2], B) == r, "cluster: quem voltou conhece as travas")
+
+
 def cluster():
     n = 4
     for i in range(n): ligar(i, n, PAIOL_REPARO_SEGUNDOS="600")  # a mudança de servidores demora a terminar
@@ -513,6 +642,7 @@ def cluster():
     ver = etiquetas_cluster(cs)
     versoes_cluster(cs, n)  # traz de volta o servidor 3 e termina sem o 0
     certo(ver(cs[3]), "cluster: quem voltou conhece as etiquetas")
+    trava_cluster(cs, n)
     print(cli("estado", i=0, n=n))
 
 
@@ -521,7 +651,7 @@ def expansao():
     d = f"{TMP}/c1/0"
     ligar(0, 1); s = cliente()
     lv = lambda c: {(k, v, a, m): None if m else c.get_object(Bucket="cofre", Key=k, VersionId=v)["Body"].read() for k, v, a, m in ids(c, "cofre")}
-    vers = lv(s); etq = lambda c: ({k: tags(c, k) for k in ("a", "c2", "mp", "v", "link")}, tags(c, "b", VersionId="null"), c.get_bucket_tagging(Bucket="etiq")["TagSet"]); etiqs = etq(s)
+    vers = lv(s); etq = lambda c: ({k: tags(c, k) for k in ("a", "c2", "mp", "v", "link")}, tags(c, "b", VersionId="null"), c.get_bucket_tagging(Bucket="etiq")["TagSet"]); etiqs = etq(s); trv = travas(s, "arquivo-morto"), travas(s, "comum")
     antes = {c["Key"]: s.get_object(Bucket="fotos", Key=c["Key"])["Body"].read() for c in s.list_objects_v2(Bucket="fotos")["Contents"]}
     matar(0, 1, signal.SIGTERM)
     os.makedirs(f"{TMP}/c3"); shutil.copytree(d, f"{TMP}/c3/0")
@@ -537,12 +667,13 @@ def expansao():
     certo({x["Key"]: c.get_object(Bucket="fotos", Key=x["Key"])["Body"].read() for x in c.list_objects_v2(Bucket="fotos")["Contents"]} == antes, "de 1 para 3 servidores: dados migrados, original pode cair")
     certo(len(vers) > 5 and lv(c) == vers, "de 1 para 3 servidores: versões migradas")
     certo(etiqs[0]["v"] == {"n": "fim"} and etq(c) == etiqs, "de 1 para 3 servidores: etiquetas migradas")
+    certo(len(trv[0]) > 3 and trv[1]["velho", "null"][3] == "ON" and (travas(c, "arquivo-morto"), travas(c, "comum")) == trv, "de 1 para 3 servidores: travas migradas")
 
 
 try:
     ligar(0, 1)
     s = cliente(); base = "http://127.0.0.1:9200"
-    basico(s, base); etiquetas(s, base); seguranca(s, base); versoes(s, base); cluster(); expansao()
+    basico(s, base); etiquetas(s, base); seguranca(s, base); versoes(s, base); trava(s, base); cluster(); expansao()
     logs = "".join(open(f"{TMP}/{f}").read() for f in os.listdir(TMP) if f.startswith("log"))
     certo("falha inesperada" not in logs and "DATA RACE" not in logs, "nenhuma falha inesperada nos registros")
     certo(SEG not in logs and "X-Amz-Signature" not in logs, "registros não vazam segredos")

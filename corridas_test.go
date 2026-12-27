@@ -315,7 +315,7 @@ func TestMassaDeVersoes(t *testing.T) {
 						}
 						n.c.gravar(ctx, m, strings.NewReader(s), int64(len(s)), nil)
 					case 2:
-						n.apagarObjeto(ctx, "bal", k, "")
+						n.apagarObjeto(ctx, "bal", k, "", false)
 					case 3:
 						var vs []string
 						n.c.listarVersoes(ctx, "bal", k, "", "", "", func(_ string, m *Meta, _ bool) bool {
@@ -323,7 +323,7 @@ func TestMassaDeVersoes(t *testing.T) {
 							return len(vs) == 4
 						})
 						if len(vs) > 0 {
-							n.apagarObjeto(ctx, "bal", k, vs[rand.Intn(len(vs))])
+							n.apagarObjeto(ctx, "bal", k, vs[rand.Intn(len(vs))], false)
 						}
 					}
 				}

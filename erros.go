@@ -71,6 +71,8 @@ func paraErro(err error) *Erro {
 		return eMudanca
 	case errors.Is(err, errQuorum):
 		return eIndisponivel
+	case errors.Is(err, errTravada):
+		return eTravado
 	case errors.Is(err, errNaoExiste):
 		return eSemObjeto
 	case errors.Is(err, context.Canceled):

@@ -47,6 +47,7 @@ type Balde struct {
 	Cors    []RegraCors       `json:"cors,omitempty"`
 	Versoes string            `json:"versoes,omitempty"` // Enabled, Suspended ou vazio (nunca ligado)
 	Etiq    map[string]string `json:"etiq,omitempty"`
+	Trava   *RegraTrava       `json:"trava,omitempty"` // trava de objetos; nil = desligada
 }
 
 type RegraCors struct {
@@ -91,6 +92,17 @@ func novoServidor(cfg *Config, c *Cluster) *Servidor {
 			return "", err
 		}
 		return b.Versoes, nil
+	}
+	c.regraTrava = func(ctx context.Context, balde string) (*RegraTrava, error) {
+		ler := s.balde
+		if c.unico() {
+			ler = s.lerBalde
+		}
+		b, err := ler(ctx, balde)
+		if err != nil {
+			return nil, err
+		}
+		return b.Trava, nil
 	}
 	return s
 }
@@ -346,13 +358,15 @@ func (s *Servidor) atender(w *resposta, r *http.Request, nome *string) error {
 		case r.Method == "GET":
 			return s.baldeGET(w, r, balde, bd, so)
 		case r.Method == "POST" && so("delete"):
-			return s.apagarVarios(w, r, balde, as)
+			return s.apagarVarios(w, r, balde, quem, as)
 		case !quem.Admin:
 			return eAcesso
 		case r.Method == "DELETE" && so():
 			return s.apagarBalde(w, r, balde)
 		case r.Method == "PUT" && so("versioning"):
 			return s.gravarVersionamento(w, r, balde, as)
+		case r.Method == "PUT" && so("object-lock"):
+			return s.gravarTravaBalde(w, r, balde, as)
 		case r.Method == "PUT" && so("tagging"):
 			return s.gravarEtiquetasBalde(w, r, balde, as)
 		case r.Method == "DELETE" && so("tagging"):
@@ -372,6 +386,8 @@ func (s *Servidor) atender(w *resposta, r *http.Request, nome *string) error {
 		return s.baixar(w, r, balde, chave, bd, quem)
 	case (r.Method == "GET" || r.Method == "PUT" || r.Method == "DELETE") && (so("tagging") || so("tagging", "versionId")):
 		return s.etiquetasObjeto(w, r, balde, chave, bd, as)
+	case (r.Method == "GET" || r.Method == "PUT") && (so("retention") || so("retention", "versionId") || so("legal-hold") || so("legal-hold", "versionId")):
+		return s.travaObjeto(w, r, balde, chave, bd, quem, as)
 	case r.Method == "GET" && so("uploadId"):
 		return s.listarPartes(w, r, balde, chave)
 	case r.Method == "PUT" && so():
@@ -388,7 +404,7 @@ func (s *Servidor) atender(w *resposta, r *http.Request, nome *string) error {
 	case r.Method == "DELETE" && so("uploadId"):
 		return s.cancelarEnvio(w, r, balde, chave)
 	case r.Method == "DELETE" && (so() || so("versionId")):
-		return s.apagarUm(w, r, balde, chave)
+		return s.apagarUm(w, r, balde, chave, quem)
 	}
 	return eNaoImplementado
 }
@@ -428,6 +444,10 @@ func (s *Servidor) lerBalde(ctx context.Context, nome string) (*Balde, error) {
 }
 
 func (s *Servidor) criarBaldeNome(ctx context.Context, nome string) error {
+	return s.criarBaldeCom(ctx, nome, Balde{})
+}
+
+func (s *Servidor) criarBaldeCom(ctx context.Context, nome string, b Balde) error {
 	if !nomeBaldeOK(nome) {
 		return eNomeBalde
 	}
@@ -435,7 +455,8 @@ func (s *Servidor) criarBaldeNome(ctx context.Context, nome string) error {
 		if m != nil {
 			return nil, eBaldeExiste
 		}
-		d, err := json.Marshal(Balde{Criado: time.Now().UnixMilli()})
+		b.Criado = time.Now().UnixMilli()
+		d, err := json.Marshal(b)
 		return &Meta{Dados: d}, err
 	})
 }
@@ -444,14 +465,24 @@ func (s *Servidor) criarBalde(w http.ResponseWriter, r *http.Request, nome strin
 	if _, err := lerPequeno(r, as, 64<<10); err != nil {
 		return err
 	}
-	if strings.EqualFold(r.Header.Get("X-Amz-Bucket-Object-Lock-Enabled"), "true") {
-		return eNaoImplementado
+	var b Balde
+	if v := r.Header.Get("X-Amz-Bucket-Object-Lock-Enabled"); strings.EqualFold(v, "true") {
+		if err := s.todosTravam(r.Context()); err != nil {
+			return err
+		}
+		b.Versoes, b.Trava = versAtivo, &RegraTrava{}
+	} else if v != "" && !strings.EqualFold(v, "false") {
+		return eArgumento
 	}
 	if a := r.Header.Get("X-Amz-Acl"); a != "" && a != "private" {
 		return eNaoImplementado
 	}
-	if err := s.criarBaldeNome(r.Context(), nome); err != nil {
+	if err := s.criarBaldeCom(r.Context(), nome, b); err != nil {
 		return err
+	}
+	if b.Trava != nil {
+		s.baldes.tirar(nome)
+		s.esperarBalde() // outro servidor pode se lembrar de um balde removido com este nome
 	}
 	w.Header().Set("Location", "/"+nome)
 	w.WriteHeader(200)
@@ -461,6 +492,15 @@ func (s *Servidor) criarBalde(w http.ResponseWriter, r *http.Request, nome strin
 // mudarBalde muda a configuração de um balde. f pode ser chamada mais de uma
 // vez, se outra mudança chegar junto: não deve ter efeito fora do balde recebido.
 func (s *Servidor) mudarBalde(ctx context.Context, nome string, f func(*Balde), w http.ResponseWriter, status int) error {
+	err := s.mudarBaldeSe(ctx, nome, func(b *Balde) error { f(b); return nil })
+	if err == nil && w != nil {
+		w.WriteHeader(status)
+	}
+	return err
+}
+
+// mudarBaldeSe é mudarBalde em que f pode recusar a mudança, vendo o balde atual.
+func (s *Servidor) mudarBaldeSe(ctx context.Context, nome string, f func(*Balde) error) error {
 	err := s.c.mudarRegistro(ctx, bBaldes, nome, func(m *Meta) (*Meta, error) {
 		if m == nil {
 			return nil, eSemBalde
@@ -469,14 +509,13 @@ func (s *Servidor) mudarBalde(ctx context.Context, nome string, f func(*Balde), 
 		if err := json.Unmarshal(m.Dados, &b); err != nil {
 			return nil, err
 		}
-		f(&b)
+		if err := f(&b); err != nil {
+			return nil, err
+		}
 		d, err := json.Marshal(b)
 		return &Meta{Dados: d}, err
 	})
 	s.baldes.tirar(nome)
-	if err == nil && w != nil {
-		w.WriteHeader(status)
-	}
 	return err
 }
 
@@ -575,7 +614,7 @@ func (s *Servidor) baldeGET(w http.ResponseWriter, r *http.Request, nome string,
 		}
 		return escreverEtiquetas(w, bd.Etiq)
 	case so("object-lock"):
-		return &Erro{"ObjectLockConfigurationNotFoundError", "Não há trava de objetos.", 404}
+		return lerTravaBalde(w, bd)
 	}
 	return eNaoImplementado
 }
@@ -710,7 +749,7 @@ func (s *Servidor) listarObjetos(w http.ResponseWriter, r *http.Request, nome st
 	return escreverXML(w, 200, res)
 }
 
-func (s *Servidor) apagarVarios(w http.ResponseWriter, r *http.Request, balde string, as *ctxAssin) error {
+func (s *Servidor) apagarVarios(w http.ResponseWriter, r *http.Request, balde string, quem *Quem, as *ctxAssin) error {
 	corpo, err := lerPequeno(r, as, 4<<20)
 	if err != nil {
 		return err
@@ -741,6 +780,7 @@ func (s *Servidor) apagarVarios(w http.ResponseWriter, r *http.Request, balde st
 		Error   []xe
 	}
 	res.X = xmlnsS3
+	fura := furaGovernanca(r, quem)
 	erros := make([]error, len(p.Object))
 	feitos := make([]*Meta, len(p.Object))
 	// Versões da mesma chave vão uma depois da outra, da mais velha à mais
@@ -769,7 +809,7 @@ func (s *Servidor) apagarVarios(w http.ResponseWriter, r *http.Request, balde st
 					} else if vid != "" && !reVid.MatchString(vid) {
 						erros[i] = eSemVersao
 					} else {
-						feitos[i], erros[i] = s.apagarObjeto(r.Context(), balde, chave, vid)
+						feitos[i], erros[i] = s.apagarObjeto(r.Context(), balde, chave, vid, fura)
 					}
 				}
 			}()
@@ -948,6 +988,9 @@ func lerCabecalhos(r *http.Request, m *Meta) error {
 	if tam > 16<<10 {
 		return &Erro{"MetadataTooLarge", "Metadados grandes demais.", 400}
 	}
+	if err := travaNoRegistro(r, m); err != nil {
+		return err
+	}
 	var err error
 	m.Etiq, err = etiquetasDoPedido(r)
 	return err
@@ -956,7 +999,7 @@ func lerCabecalhos(r *http.Request, m *Meta) error {
 func recusarNaoSuportados(r *http.Request) error {
 	h := r.Header
 	for k := range h {
-		if strings.HasPrefix(k, "X-Amz-Server-Side-Encryption-Customer") || strings.HasPrefix(k, "X-Amz-Object-Lock") || strings.HasPrefix(k, "X-Amz-Grant-") || k == "X-Amz-Website-Redirect-Location" {
+		if strings.HasPrefix(k, "X-Amz-Server-Side-Encryption-Customer") || strings.HasPrefix(k, "X-Amz-Grant-") || k == "X-Amz-Website-Redirect-Location" {
 			return eNaoImplementado
 		}
 	}
@@ -1010,6 +1053,14 @@ func (s *Servidor) enviar(w http.ResponseWriter, r *http.Request, balde, chave s
 	m := &Meta{B: balde, K: chave}
 	if err := lerCabecalhos(r, m); err != nil {
 		return err
+	}
+	if len(m.Dados) > 0 {
+		if err := s.conferirTravaPedida(r.Context(), m); err != nil {
+			return err
+		}
+		if err := exigirSoma(r); err != nil {
+			return err
+		}
 	}
 	cond, err := s.condicaoEscrita(r)
 	if err != nil {
@@ -1187,6 +1238,13 @@ func (s *Servidor) baixar(w http.ResponseWriter, r *http.Request, balde, chave s
 		if len(m.Etiq) > 0 && !quem.Anon {
 			h.Set("X-Amz-Tagging-Count", strconv.Itoa(len(m.Etiq)))
 		}
+		if !quem.Anon && (bd.Trava != nil || len(m.Dados) > 0) {
+			t, err := s.c.travaDe(ctx, m)
+			if err != nil {
+				return err
+			}
+			porCabecalhosTrava(w, t)
+		}
 		h.Set("Accept-Ranges", "bytes")
 		h.Set("X-Amz-Server-Side-Encryption", "AES256")
 		h.Set("Content-Length", strconv.FormatInt(ate-de+1, 10))
@@ -1347,7 +1405,14 @@ func (s *Servidor) copiar(w http.ResponseWriter, r *http.Request, balde, chave s
 		if src.B == balde && src.K == chave && !strings.Contains(r.Header.Get("X-Amz-Copy-Source"), "?") {
 			return &Erro{"InvalidRequest", "Copiar um objeto sobre ele mesmo exige trocar os metadados (REPLACE).", 400}
 		}
+		// A trava da origem não vem junto: vale a do pedido, ou a padrão do balde.
+		if err := travaNoRegistro(r, m); err != nil {
+			return err
+		}
 		m.Tipo, m.H = src.Tipo, src.H
+	}
+	if err := s.conferirTravaPedida(r.Context(), m); err != nil {
+		return err
 	}
 	if m.Etiq, err = etiquetasDaCopia(r, src); err != nil {
 		return err
@@ -1402,6 +1467,9 @@ func (s *Servidor) iniciarEnvio(w http.ResponseWriter, r *http.Request, balde, c
 	if err := lerCabecalhos(r, m); err != nil {
 		return err
 	}
+	if err := s.conferirTravaPedida(r.Context(), m); err != nil {
+		return err
+	}
 	id := hexAleatorio(16)
 	if err := s.c.gravarRegistro(r.Context(), bEnvios, chaveEnvio(balde, chave, id), Envio{m, time.Now().UnixMilli()}, nil); err != nil {
 		return err
@@ -1426,6 +1494,9 @@ func (s *Servidor) enviarParte(w http.ResponseWriter, r *http.Request, balde, ch
 	}
 	if t, err := textoEtiquetas(r); err != nil || t != "" {
 		return &Erro{"InvalidArgument", "As etiquetas vão no início do envio em partes, não em cada parte.", 400}
+	}
+	if t, err := travaDoPedido(r); err != nil || t != nil {
+		return &Erro{"InvalidArgument", "A trava vai no início do envio em partes, não em cada parte.", 400}
 	}
 	if _, err := s.envio(r.Context(), balde, chave, id); err != nil {
 		return err

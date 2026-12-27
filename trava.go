@@ -1,0 +1,767 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"encoding/xml"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	bolt "go.etcd.io/bbolt"
+)
+
+// Trava de objetos (Object Lock): uma versão travada não pode ser apagada.
+//
+// A trava pedida no envio, ou a padrão do balde, nasce em Meta.Dados e não muda
+// mais. Qualquer mudança depois disso vai para o registro da versão no balde
+// interno _travas, que então vale no lugar dela. Ele só muda por mudarRegistro,
+// que não perde mudanças simultâneas, e fica fora do registro do objeto: mexer
+// em etiquetas ao mesmo tempo não alcança a trava.
+//
+// Quem apaga uma versão passa antes pelo mesmo registro e a marca como Apagada.
+// Travar e apagar disputam ali: só um dos dois é confirmado.
+
+const (
+	bTravas = "_travas" // mesma chave de _versoes
+
+	modoGov  = "GOVERNANCE"
+	modoConf = "COMPLIANCE"
+)
+
+type Trava struct {
+	Modo   string `json:"modo,omitempty"`
+	Ate    int64  `json:"ate,omitempty"`    // ms
+	Guarda string `json:"guarda,omitempty"` // ON, OFF ou vazio (nunca pedida)
+	// Só no registro de _travas.
+	Seq     int64  `json:"seq,omitempty"`     // de qual conteúdo é a trava: a versão "null" pode ter tido outros
+	Apagada bool   `json:"apagada,omitempty"` // exclusão autorizada; não aceita mais trava
+	Op      string `json:"op,omitempty"`      // quem gravou, para só desfazer o que é seu
+}
+
+// RegraTrava é a configuração do balde. Existir já quer dizer trava ligada; o
+// resto é o padrão das gravações novas.
+type RegraTrava struct {
+	Modo string `json:"modo,omitempty"`
+	Dias int    `json:"dias,omitempty"`
+	Anos int    `json:"anos,omitempty"`
+}
+
+var (
+	errTravada = errors.New("versão travada")
+
+	eTravado      = &Erro{"AccessDenied", "Esta versão está travada: não pode ser apagada, nem ter a retenção encurtada, até o prazo vencer ou a guarda legal ser tirada.", 403}
+	eSendoApagada = &Erro{"OperationAborted", "Esta versão está sendo apagada e não pode mais ser travada.", 409}
+	eBaldeSemTrav = &Erro{"InvalidRequest", "Este balde não tem a trava de objetos ligada.", 400}
+	eSemTrava     = &Erro{"NoSuchObjectLockConfiguration", "Esta versão não tem essa trava.", 404}
+	eTravaVersoes = &Erro{"InvalidBucketState", "A trava de objetos exige o versionamento ligado, e ele não pode ser suspenso depois.", 409}
+	eDataPassada  = &Erro{"InvalidArgument", "A data da retenção precisa estar no futuro.", 400}
+	eServVelho    = &Erro{"ServiceUnavailable", "Para ligar a trava de objetos, todos os servidores precisam estar no ar e na mesma versão do Paiol.", 503}
+	eNullOcupada  = &Erro{"ServiceUnavailable", "Para travar um arquivo de antes do versionamento, todos os servidores que o guardam precisam estar no ar e com a mesma cópia. Tente de novo em instantes.", 503}
+)
+
+// lerTrava lê a trava guardada em um registro; nil se não houver. Campo
+// desconhecido é erro: quem não entende a trava inteira não pode apagar.
+func (m *Meta) lerTrava() (*Trava, error) {
+	if len(m.Dados) == 0 {
+		return nil, nil
+	}
+	d := json.NewDecoder(bytes.NewReader(m.Dados))
+	d.DisallowUnknownFields()
+	t := &Trava{}
+	return t, d.Decode(t)
+}
+
+func (m *Meta) porTrava(t Trava) (err error) {
+	m.Dados, err = json.Marshal(t)
+	return
+}
+
+// travaDaVersao devolve o que vale para a versão m, dado o registro de _travas.
+func travaDaVersao(reg, m *Meta) (Trava, error) {
+	if reg.vivo() {
+		t, err := reg.lerTrava()
+		if err != nil {
+			return Trava{}, err
+		}
+		if t != nil && t.Seq == m.seq() {
+			return *t, nil
+		}
+	}
+	t, err := m.lerTrava()
+	if t == nil || err != nil {
+		return Trava{}, err
+	}
+	return *t, nil
+}
+
+func (t *Trava) retida(hora time.Time) bool { return t.Modo != "" && t.Ate > hora.UnixMilli() }
+
+// impede devolve erro se a versão não puder ser apagada. fura é o administrador
+// pedindo para passar por cima de GOVERNANCE.
+func (t *Trava) impede(hora time.Time, fura bool) error {
+	if t.Guarda == "ON" || t.retida(hora) && (t.Modo != modoGov || !fura) {
+		return eTravado
+	}
+	return nil
+}
+
+// reter troca a retenção. Modo vazio a tira.
+func (t *Trava) reter(modo string, ate int64, hora time.Time, fura bool) error {
+	menor := modo != t.Modo || ate < t.Ate
+	if t.retida(hora) && menor && (t.Modo != modoGov || !fura) {
+		return eTravado
+	}
+	t.Modo, t.Ate = modo, ate
+	return nil
+}
+
+func (r *RegraTrava) ate(desde time.Time) int64 {
+	return desde.AddDate(r.Anos, 0, r.Dias).UnixMilli()
+}
+
+// ---------- cluster ----------
+
+// horaSegura é a hora do relógio mais atrasado entre os servidores no ar: um
+// relógio adiantado não pode vencer uma retenção antes do tempo.
+func (c *Cluster) horaSegura(ctx context.Context) (time.Time, error) {
+	if c.unico() {
+		return time.Now(), nil
+	}
+	// Entre uma consulta e outra, conta pelo tempo corrido, que não muda se
+	// alguém acertar o relógio deste servidor.
+	if x, ok := c.relogio.pegar(""); ok {
+		return x[0].Add(time.Since(x[1])), nil
+	}
+	fora, ini := 0, time.Now()
+	hora := ini
+	for _, e := range c.estados(ctx) {
+		if !e.NoAr {
+			fora++
+			continue
+		}
+		if h := time.UnixMilli(e.Hora); h.Before(hora) {
+			hora = h
+		}
+	}
+	if fora >= c.escrita() {
+		return time.Time{}, errQuorum
+	}
+	c.relogio.por("", [2]time.Time{hora, ini})
+	return hora.Add(time.Since(ini)), nil
+}
+
+// regraDe diz a configuração de trava do balde; nil é trava desligada.
+func (c *Cluster) regraDe(ctx context.Context, balde string) (*RegraTrava, error) {
+	if c.regraTrava == nil || interno(balde) {
+		return nil, nil
+	}
+	return c.regraTrava(ctx, balde)
+}
+
+// travarNovo confere a trava pedida em uma gravação e aplica a padrão do balde.
+func (r *RegraTrava) travarNovo(m *Meta) error {
+	t, err := m.lerTrava()
+	if err != nil {
+		return err
+	}
+	if r == nil {
+		if t != nil {
+			return eBaldeSemTrav
+		}
+		return nil
+	}
+	if r.Modo == "" || t != nil && t.Modo != "" {
+		return nil
+	}
+	if t == nil {
+		t = &Trava{}
+	}
+	t.Modo, t.Ate = r.Modo, r.ate(m.hora())
+	return m.porTrava(*t)
+}
+
+// travaDe lê a trava que vale para uma versão.
+func (c *Cluster) travaDe(ctx context.Context, m *Meta) (Trava, error) {
+	reg, err := c.registro(ctx, bTravas, chaveVersao(m.B, m.K, m.versaoS3()))
+	if err != nil {
+		return Trava{}, err
+	}
+	return travaDaVersao(reg, m)
+}
+
+// podeApagar diz se uma versão pode ser apagada de vez agora: nil, eTravado ou
+// o erro que impediu de saber, que também quer dizer não. É só uma consulta,
+// para não tentar à toa: quem garante é excluirVersao.
+func (c *Cluster) podeApagar(ctx context.Context, m *Meta) error {
+	if m.Marca {
+		return nil
+	}
+	t, err := c.travaDe(ctx, m)
+	if err != nil || t.Apagada {
+		return err
+	}
+	hora, err := c.horaSegura(ctx)
+	if err != nil {
+		return err
+	}
+	return t.impede(hora, false)
+}
+
+// mudarTrava muda a trava de uma versão. vid vazio é a vigente. f recebe a trava
+// atual e pode ser chamada mais de uma vez.
+func (c *Cluster) mudarTrava(ctx context.Context, b, k, vid string, f func(t *Trava, hora time.Time) error) error {
+	ctx = context.WithoutCancel(ctx)
+	if c.unico() {
+		t := c.trava(b, k)
+		t.Lock()
+		defer t.Unlock()
+	}
+	if vid == "" {
+		vig, err := c.ler(ctx, b, k)
+		if err != nil {
+			return err
+		}
+		vid = vig.versaoS3()
+	}
+	m, err := c.lerVersao(ctx, b, k, vid)
+	if err != nil {
+		return err
+	}
+	if m.Marca {
+		return eMarcador
+	}
+	hora, err := c.horaSegura(ctx)
+	if err != nil {
+		return err
+	}
+	chave, op, criou := chaveVersao(b, k, vid), hexAleatorio(8), false
+	mudar := func(reg *Meta) (*Meta, error) {
+		t, err := travaDaVersao(reg, m)
+		if err != nil {
+			return nil, err
+		}
+		if t.Apagada {
+			return nil, eSendoApagada
+		}
+		if err := f(&t, hora); err != nil {
+			return nil, err
+		}
+		criou = reg == nil
+		t.Seq, t.Op = m.seq(), op
+		n := &Meta{}
+		return n, n.porTrava(t)
+	}
+	if c.unico() {
+		return c.mudarTravaLocal(chave, mudar)
+	}
+	if vid == vidNulo {
+		if m.Vid == "" { // vira a versão "null" de verdade
+			if _, err := c.ajustar(ctx, b, k, vid, func(*Meta) error { return nil }); err != nil {
+				return err
+			}
+		}
+		if err := c.nulaEmTodos(ctx, b, k, m.seq()); err != nil {
+			return err
+		}
+	}
+	if err := c.mudarRegistro(ctx, bTravas, chave, mudar); err != nil {
+		return err
+	}
+	// A versão pode ter sido apagada entre a leitura e a trava. Quem apaga
+	// depois da trava a encontra.
+	if vid == vidNulo {
+		err = c.nulaEmTodos(ctx, b, k, m.seq())
+	}
+	if err == nil {
+		var x *Meta
+		if x, err = c.lerVersao(ctx, b, k, vid); err == nil && x.seq() != m.seq() {
+			err = errNaoExiste
+		}
+	}
+	if err != nil && criou {
+		c.esquecerTrava(ctx, chave, func(t *Trava) bool { return t.Op == op })
+	}
+	return err
+}
+
+// mudarTravaLocal é o mudarRegistro de um servidor só, para quem já segura a
+// trava do objeto.
+func (c *Cluster) mudarTravaLocal(chave string, f func(*Meta) (*Meta, error)) error {
+	reg, err := c.arm.meta(bTravas, chave)
+	if err != nil {
+		return err
+	}
+	n, err := f(reg)
+	if err != nil {
+		return err
+	}
+	n.B, n.K, n.V, n.Mod = bTravas, chave, proximaVersao(reg), time.Now().UnixMilli()
+	return c.arm.confirmar(n)
+}
+
+// nulaEmTodos confere que todos os donos têm a versão "null" com o mesmo
+// conteúdo, e a trava dela, se houver. A "null" é a única versão que pode ser
+// trocada por outra: com a trava em todos eles, nenhum aceita a troca, nem de
+// um servidor que ainda se lembre do balde sem versionamento (veja conferirTrava).
+func (c *Cluster) nulaEmTodos(ctx context.Context, b, k string, seq int64) error {
+	chave := chaveVersao(b, k, vidNulo)
+	for _, id := range [][2]string{{bTravas, chave}, {bVersoes, chave}, {b, k}} {
+		m, err := c.registro(ctx, id[0], id[1])
+		if err != nil {
+			return err
+		}
+		if id[0] == bVersoes && !m.vivo() {
+			return errNaoExiste
+		}
+		if m == nil {
+			continue
+		}
+		for _, n := range c.donos(b, k) {
+			if err := c.entregar(ctx, n, m); err != nil && !ehErro(err, errVersaoApagada) {
+				return eNullOcupada
+			}
+			x, err := c.noMeta(ctx, n, id[0], id[1])
+			if err != nil || x == nil {
+				return eNullOcupada
+			}
+			if id[0] != bTravas && x.vivo() && x.versaoS3() == vidNulo && x.seq() != seq {
+				c.pedirReparo() // uma gravação antiga que só este servidor recebeu
+				return eNullOcupada
+			}
+		}
+	}
+	return nil
+}
+
+// autorizarExclusao marca a versão como Apagada, se a trava deixar. usou diz se
+// o balde ou a versão têm trava; sem ela não há o que marcar, nem pedido a mais
+// aos outros servidores. Se este ainda não souber que a trava foi ligada, quem
+// recusa é conferirTrava.
+//
+// A marca não se desfaz: depois dela a exclusão pode já estar em algum servidor.
+// Se uma queda impedir o resto, a versão continua legível, não aceita trava, e
+// sai quando pedirem a exclusão de novo.
+func (c *Cluster) autorizarExclusao(ctx context.Context, m *Meta, fura bool) (usou bool, err error) {
+	if m.Marca {
+		return false, nil // marcador não se trava
+	}
+	chave := chaveVersao(m.B, m.K, m.versaoS3())
+	if len(m.Dados) == 0 {
+		if reg, err := c.arm.meta(bTravas, chave); err != nil {
+			return false, err
+		} else if !reg.vivo() {
+			if r, err := c.regraDe(ctx, m.B); err != nil || r == nil {
+				return false, err
+			}
+		}
+	}
+	hora, err := c.horaSegura(ctx)
+	if err != nil {
+		return false, err
+	}
+	marcar := func(reg *Meta) (*Meta, error) {
+		t, err := travaDaVersao(reg, m)
+		if err != nil {
+			return nil, err
+		}
+		if !t.Apagada {
+			if err := t.impede(hora, fura); err != nil {
+				return nil, err
+			}
+		}
+		n := &Meta{}
+		return n, n.porTrava(Trava{Seq: m.seq(), Apagada: true})
+	}
+	if c.unico() {
+		return true, c.mudarTravaLocal(chave, marcar)
+	}
+	return true, c.mudarRegistro(ctx, bTravas, chave, marcar)
+}
+
+// esquecerTrava tira, em cluster, o registro que não serve mais. Se falhar, só
+// sobra ele no índice.
+func (c *Cluster) esquecerTrava(ctx context.Context, chave string, se func(*Trava) bool) {
+	tirar := func(reg *Meta) (*Meta, error) {
+		if !reg.vivo() {
+			return nil, errNaoExiste
+		}
+		if t, err := reg.lerTrava(); err != nil || t == nil || !se(t) {
+			return nil, errTravada
+		}
+		return &Meta{Del: true}, nil
+	}
+	c.mudarRegistro(ctx, bTravas, chave, tirar)
+}
+
+// ---------- disco ----------
+
+// conferirTrava é a última barreira, em cada servidor, para o que não passou
+// por autorizarExclusao: um servidor desatualizado, ou um que leu o balde antes
+// de a trava ser ligada e só agora terminou. Não olha o prazo: em balde com
+// trava, exclusão certa vem sempre marcada.
+func (a *Armazem) conferirTrava(tx *bolt.Tx, m *Meta) error {
+	b, k := origem(m.B, m.K)
+	if interno(b) {
+		return nil
+	}
+	travada := func(x *Meta) (*Trava, error) {
+		reg, err := lerIdx(tx, chaveIdx(bTravas, chaveVersao(b, k, x.versaoS3())))
+		if err != nil || !reg.vivo() {
+			return nil, err
+		}
+		t, err := reg.lerTrava()
+		if err != nil || t == nil || t.Apagada {
+			return nil, err
+		}
+		return t, nil
+	}
+	switch {
+	case m.B == bVersoes && m.Del:
+		if t, err := m.lerTrava(); err != nil || t != nil && t.Apagada {
+			return err
+		}
+		x, err := lerIdx(tx, chaveIdx(m.B, m.K))
+		if err != nil {
+			return err
+		}
+		t, err := travada(m)
+		if err != nil {
+			return err
+		}
+		if (t == nil || t.Seq != m.Seq) && !(x.vivo() && x.seq() == m.Seq && len(x.Dados) > 0) {
+			return nil
+		}
+		if x.vivo() {
+			// Passa à frente da exclusão recusada, para o reparo desfazê-la em
+			// quem a aceitou.
+			y := *x
+			y.V = max(x.V, versaoTroca(m.V))
+			if _, _, err := a.trocarRegistro(tx, &y); err != nil {
+				return err
+			}
+		}
+		return errTravada
+	case m.deTroca(): // o que houver aqui de antes do versionamento vira a "null"
+		return nil
+	case m.Del: // o objeto de antes do versionamento pode não ter outra cópia
+		x, err := lerIdx(tx, chaveIdx(m.B, m.K))
+		if err != nil || !x.vivo() || x.Vid != "" {
+			return err
+		}
+		if t, err := travada(x); err != nil || t == nil || t.Seq != x.seq() {
+			return err
+		}
+		return errTravada
+	case m.versaoS3() == vidNulo:
+		if t, err := travada(m); err != nil || t == nil || t.Seq == m.seq() {
+			return err
+		}
+		return errTravada
+	}
+	return nil
+}
+
+// ---------- API ----------
+
+func modoOK(m string) bool { return m == modoGov || m == modoConf }
+
+// lerRetencao confere a data de uma retenção nova.
+func lerRetencao(data string) (int64, error) {
+	t, err := time.Parse(time.RFC3339, data)
+	if err != nil {
+		return 0, &Erro{"InvalidArgument", "Data de retenção inválida. Use o formato 2030-12-31T00:00:00Z.", 400}
+	}
+	if !t.After(time.Now()) {
+		return 0, eDataPassada
+	}
+	return t.UnixMilli(), nil
+}
+
+var cabecalhosTrava = []string{"X-Amz-Object-Lock-Mode", "X-Amz-Object-Lock-Retain-Until-Date", "X-Amz-Object-Lock-Legal-Hold"}
+
+// travaDoPedido lê a trava que vem junto de uma gravação; nil se não houver.
+func travaDoPedido(r *http.Request) (*Trava, error) {
+	var v [3]string
+	for i, k := range cabecalhosTrava {
+		var err error
+		if v[i], err = valorUnico(r, k); err != nil {
+			return nil, err
+		}
+	}
+	modo, data, guarda := v[0], v[1], v[2]
+	if modo == "" && data == "" && guarda == "" {
+		return nil, nil
+	}
+	t := &Trava{Modo: modo, Guarda: guarda}
+	if (modo == "") != (data == "") {
+		return nil, &Erro{"InvalidArgument", "x-amz-object-lock-mode e x-amz-object-lock-retain-until-date precisam vir juntos.", 400}
+	}
+	if guarda != "" && guarda != "ON" && guarda != "OFF" {
+		return nil, &Erro{"InvalidArgument", "x-amz-object-lock-legal-hold deve ser ON ou OFF.", 400}
+	}
+	if modo != "" {
+		if !modoOK(modo) {
+			return nil, &Erro{"InvalidArgument", "x-amz-object-lock-mode deve ser GOVERNANCE ou COMPLIANCE.", 400}
+		}
+		var err error
+		if t.Ate, err = lerRetencao(data); err != nil {
+			return nil, err
+		}
+	}
+	return t, nil
+}
+
+// travaNoRegistro põe em m a trava pedida junto da gravação, se houver.
+func travaNoRegistro(r *http.Request, m *Meta) error {
+	t, err := travaDoPedido(r)
+	if err != nil || t == nil {
+		return err
+	}
+	return m.porTrava(*t)
+}
+
+// conferirTravaPedida recusa já no começo do envio o que publicar recusaria no fim.
+func (s *Servidor) conferirTravaPedida(ctx context.Context, m *Meta) error {
+	if len(m.Dados) == 0 {
+		return nil
+	}
+	bd, err := s.balde(ctx, m.B)
+	if err == nil && bd.Trava == nil {
+		err = eBaldeSemTrav
+	}
+	return err
+}
+
+// exigirSoma pede, como o S3, um Content-MD5 ou checksum. O valor, se vier no
+// cabeçalho, é conferido por novoCorpo.
+func exigirSoma(r *http.Request) error {
+	tem := r.Header.Get("Content-Md5") != "" || strings.HasPrefix(strings.ToLower(r.Header.Get("X-Amz-Trailer")), "x-amz-checksum-")
+	for a := range somas {
+		tem = tem || r.Header.Get("X-Amz-Checksum-"+a) != ""
+	}
+	if !tem {
+		return &Erro{"InvalidRequest", "Pedidos com trava de objetos exigem o cabeçalho Content-MD5 ou x-amz-checksum-*.", 400}
+	}
+	return nil
+}
+
+// furaGovernanca diz se o pedido pode passar por cima de uma retenção GOVERNANCE.
+func furaGovernanca(r *http.Request, quem *Quem) bool {
+	v, err := valorUnico(r, "X-Amz-Bypass-Governance-Retention")
+	return err == nil && strings.EqualFold(v, "true") && quem.Admin
+}
+
+func porCabecalhosTrava(w http.ResponseWriter, t Trava) {
+	if t.Modo != "" {
+		w.Header().Set(cabecalhosTrava[0], t.Modo)
+		w.Header().Set(cabecalhosTrava[1], time.UnixMilli(t.Ate).UTC().Format(dataISO))
+	}
+	if t.Guarda != "" {
+		w.Header().Set(cabecalhosTrava[2], t.Guarda)
+	}
+}
+
+type restoXML []struct{ XMLName xml.Name }
+
+type xmlRetencao struct {
+	XMLName xml.Name `xml:"Retention"`
+	X       string   `xml:"xmlns,attr,omitempty"`
+	Mode    string   `xml:",omitempty"`
+	Ate     string   `xml:"RetainUntilDate,omitempty"`
+	Resto   restoXML `xml:",any"`
+}
+
+type xmlGuarda struct {
+	XMLName xml.Name `xml:"LegalHold"`
+	X       string   `xml:"xmlns,attr,omitempty"`
+	Status  string
+	Resto   restoXML `xml:",any"`
+}
+
+// travaObjeto atende GET e PUT de ?retention e ?legal-hold.
+func (s *Servidor) travaObjeto(w http.ResponseWriter, r *http.Request, balde, chave string, bd *Balde, quem *Quem, as *ctxAssin) error {
+	ctx := r.Context()
+	guarda := r.URL.Query().Has("legal-hold")
+	vid, err := versaoPedida(r.URL.Query())
+	if err != nil {
+		return err
+	}
+	if bd.Trava == nil {
+		return eBaldeSemTrav
+	}
+	if r.Method == "GET" {
+		m, err := s.lerObjeto(ctx, balde, chave, vid)
+		if err != nil {
+			if m != nil {
+				porVersao(w, m)
+			}
+			return err
+		}
+		t, err := s.c.travaDe(ctx, m)
+		if err != nil {
+			return err
+		}
+		if guarda && t.Guarda != "" {
+			return escreverXML(w, 200, xmlGuarda{X: xmlnsS3, Status: t.Guarda})
+		}
+		if !guarda && t.Modo != "" {
+			return escreverXML(w, 200, xmlRetencao{X: xmlnsS3, Mode: t.Modo, Ate: time.UnixMilli(t.Ate).UTC().Format(dataISO)})
+		}
+		return eSemTrava
+	}
+	if err := exigirSoma(r); err != nil {
+		return err
+	}
+	corpo, err := lerPequeno(r, as, 64<<10)
+	if err != nil {
+		return err
+	}
+	var mudar func(*Trava, time.Time) error
+	if guarda {
+		var x xmlGuarda
+		if xml.Unmarshal(corpo, &x) != nil || len(x.Resto) > 0 || x.Status != "ON" && x.Status != "OFF" {
+			return eXML
+		}
+		mudar = func(t *Trava, _ time.Time) error { t.Guarda = x.Status; return nil }
+	} else {
+		var x xmlRetencao
+		if xml.Unmarshal(corpo, &x) != nil || len(x.Resto) > 0 || (x.Mode == "") != (x.Ate == "") || x.Mode != "" && !modoOK(x.Mode) {
+			return eXML
+		}
+		var ate int64
+		if x.Mode != "" {
+			if ate, err = lerRetencao(x.Ate); err != nil {
+				return err
+			}
+		}
+		fura := furaGovernanca(r, quem)
+		mudar = func(t *Trava, hora time.Time) error { return t.reter(x.Mode, ate, hora, fura) }
+	}
+	err = s.c.mudarTrava(ctx, balde, chave, vid, mudar)
+	if errors.Is(err, errNaoExiste) && vid != "" {
+		return eSemVersao
+	} else if err != nil {
+		return err
+	}
+	w.WriteHeader(200)
+	return nil
+}
+
+type xmlPadrao struct {
+	Mode  string
+	Days  *int     `xml:",omitempty"`
+	Years *int     `xml:",omitempty"`
+	Resto restoXML `xml:",any"`
+}
+
+type xmlRegraTrava struct {
+	DefaultRetention *xmlPadrao
+	Resto            restoXML `xml:",any"`
+}
+
+type xmlTravaBalde struct {
+	XMLName           xml.Name `xml:"ObjectLockConfiguration"`
+	X                 string   `xml:"xmlns,attr,omitempty"`
+	ObjectLockEnabled string
+	Rule              []xmlRegraTrava `xml:",omitempty"`
+	Resto             restoXML        `xml:",any"`
+}
+
+func lerRegraTrava(corpo []byte) (*RegraTrava, error) {
+	var x xmlTravaBalde
+	if xml.Unmarshal(corpo, &x) != nil || x.ObjectLockEnabled != "Enabled" || len(x.Rule) > 1 || len(x.Resto) > 0 {
+		return nil, eXML
+	}
+	g := &RegraTrava{}
+	if len(x.Rule) == 0 {
+		return g, nil
+	}
+	p := x.Rule[0].DefaultRetention
+	if p == nil || len(x.Rule[0].Resto)+len(p.Resto) > 0 || !modoOK(p.Mode) || (p.Days == nil) == (p.Years == nil) {
+		return nil, eXML
+	}
+	g.Modo = p.Mode
+	n, lim := &g.Dias, 36500
+	v := p.Days
+	if v == nil {
+		n, lim, v = &g.Anos, 100, p.Years
+	}
+	if *v < 1 || *v > lim {
+		return nil, &Erro{"InvalidRetentionPeriod", "O prazo padrão deve ficar entre 1 dia e 100 anos.", 400}
+	}
+	*n = *v
+	return g, nil
+}
+
+func lerTravaBalde(w http.ResponseWriter, bd *Balde) error {
+	g := bd.Trava
+	if g == nil {
+		return &Erro{"ObjectLockConfigurationNotFoundError", "Não há trava de objetos.", 404}
+	}
+	x := xmlTravaBalde{X: xmlnsS3, ObjectLockEnabled: "Enabled"}
+	if g.Modo != "" {
+		p := &xmlPadrao{Mode: g.Modo}
+		if g.Dias > 0 {
+			p.Days = &g.Dias
+		} else {
+			p.Years = &g.Anos
+		}
+		x.Rule = []xmlRegraTrava{{DefaultRetention: p}}
+	}
+	return escreverXML(w, 200, x)
+}
+
+// todosTravam diz se todos os servidores estão no ar e conhecem a trava: um
+// desatualizado gravaria sem a retenção padrão e apagaria sem conferir nada.
+func (s *Servidor) todosTravam(ctx context.Context) error {
+	if s.c.unico() {
+		return nil
+	}
+	for _, e := range s.c.estados(ctx) {
+		if !e.NoAr || !e.Trava {
+			return eServVelho
+		}
+	}
+	return nil
+}
+
+// esperarBalde só volta quando nenhum servidor usa mais a configuração antiga.
+func (s *Servidor) esperarBalde() {
+	if !s.c.unico() {
+		time.Sleep(s.baldes.ttl + time.Second)
+	}
+}
+
+func (s *Servidor) gravarTravaBalde(w http.ResponseWriter, r *http.Request, nome string, as *ctxAssin) error {
+	if err := exigirSoma(r); err != nil {
+		return err
+	}
+	corpo, err := lerPequeno(r, as, 64<<10)
+	if err != nil {
+		return err
+	}
+	g, err := lerRegraTrava(corpo)
+	if err != nil {
+		return err
+	}
+	ctx := context.WithoutCancel(r.Context())
+	if err := s.todosTravam(ctx); err != nil {
+		return err
+	}
+	err = s.mudarBaldeSe(ctx, nome, func(b *Balde) error {
+		if b.Versoes != versAtivo {
+			return eTravaVersoes
+		}
+		b.Trava = g
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	s.esperarBalde()
+	w.WriteHeader(200)
+	return nil
+}

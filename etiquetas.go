@@ -82,17 +82,19 @@ func lerEtiquetas(corpo []byte, lim int) (map[string]string, error) {
 	return r, nil
 }
 
-// textoEtiquetas devolve o x-amz-tagging do pedido. Alguns clientes o põem na
-// consulta dos links assinados, em vez de no cabeçalho.
-func textoEtiquetas(r *http.Request) (string, error) {
-	vs := append([]string(nil), r.Header.Values("X-Amz-Tagging")...)
+func textoEtiquetas(r *http.Request) (string, error) { return valorUnico(r, "X-Amz-Tagging") }
+
+// valorUnico devolve um x-amz-* do pedido. Alguns clientes o põem na consulta
+// dos links assinados, em vez de no cabeçalho.
+func valorUnico(r *http.Request, nome string) (string, error) {
+	vs := append([]string(nil), r.Header.Values(nome)...)
 	for k, x := range r.URL.Query() {
-		if strings.EqualFold(k, "x-amz-tagging") {
+		if strings.EqualFold(k, nome) {
 			vs = append(vs, x...)
 		}
 	}
 	if len(vs) > 1 {
-		return "", &Erro{"InvalidArgument", "Há mais de um x-amz-tagging.", 400}
+		return "", &Erro{"InvalidArgument", "Há mais de um " + strings.ToLower(nome) + ".", 400}
 	}
 	return strings.Join(vs, ""), nil
 }

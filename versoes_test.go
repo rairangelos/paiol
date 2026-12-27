@@ -89,7 +89,7 @@ func (n *noTeste) por(t *testing.T, k, texto string) string {
 
 func (n *noTeste) apagar(t *testing.T, k, vid string) *Meta {
 	t.Helper()
-	m, err := n.apagarObjeto(context.Background(), "bal", k, vid)
+	m, err := n.apagarObjeto(context.Background(), "bal", k, vid, false)
 	if err != nil {
 		t.Fatal("apagar", k, vid, err)
 	}
@@ -527,7 +527,7 @@ func TestServidorForaEReparo(t *testing.T) {
 	if err := a.c.gravar(context.Background(), &Meta{B: "bal", K: "k"}, strings.NewReader("y"), 1, nil); !errors.Is(err, errQuorum) {
 		t.Fatal("gravou sem maioria", err)
 	}
-	if _, err := a.apagarObjeto(context.Background(), "bal", "k", v1); !errors.Is(err, errQuorum) {
+	if _, err := a.apagarObjeto(context.Background(), "bal", "k", v1, false); !errors.Is(err, errQuorum) {
 		t.Fatal("apagou sem maioria", err)
 	}
 	b.fora.Store(false)
@@ -576,7 +576,7 @@ func TestExclusoesSimultaneas(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if _, err := nos[i%len(nos)].apagarObjeto(context.Background(), "bal", "k", v); err != nil {
+				if _, err := nos[i%len(nos)].apagarObjeto(context.Background(), "bal", "k", v, false); err != nil {
 					t.Error(err)
 				}
 			}()
