@@ -616,7 +616,12 @@ func (c *Cluster) versaoMaisNova(ctx context.Context, b, k, fora string, ate int
 		return nil, err
 	}
 	if n.vivo() && (r == nil || n.seq() > r.seq()) {
-		r = n
+		if n, err = c.nulaTravada(ctx, b, k, n); err != nil {
+			return nil, err
+		}
+		if r == nil || n.seq() > r.seq() {
+			r = n
+		}
 	}
 	return r, nil
 }

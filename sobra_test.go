@@ -211,6 +211,80 @@ func TestSobraNaoTiraATravada(t *testing.T) {
 	}
 }
 
+// A sobra de uma gravação pode ter ficado só como versão. Os donos da travada não a
+// aceitam como vigente, e insistir nela não pode segurar a mudança de servidores.
+func TestSobraNaoSeguraAMudanca(t *testing.T) {
+	ctx := context.Background()
+	for _, com := range [][]int{{2}, {1, 2}} {
+		t.Run(fmt.Sprint(com), func(t *testing.T) {
+			g := novoGrupo(t, 4)
+			nos := g.ligar(3, 0, 1, 2, 3)
+			if err := nos[0].criarBaldeNome(ctx, "bal"); err != nil {
+				t.Fatal(err)
+			}
+			assentar(t, nos)
+			var ks []string
+			for i := 0; len(ks) < 3; i++ {
+				if k := fmt.Sprint("k", i); !slices.Contains(nos[0].c.donos("bal", k), nos[0].c.nos[3]) {
+					ks = append(ks, k)
+				}
+			}
+			for _, k := range ks {
+				nos[0].por(t, k, "travada")
+				nos[2].falhar(t, []*noTeste{nos[0], nos[1], nos[3]}, "gravar", k)
+				m, err := nos[2].c.arm.meta("bal", k)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, i := range com {
+					if err := nos[2].c.entregar(ctx, nos[2].c.nos[i], m.comoVersao()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, i := range com {
+					x, err := nos[i].c.arm.meta("bal", k)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := nos[i].c.arm.descartar("bal", k, x.V); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			nos = g.ligar(2, 0, 3)
+			travarBalde(t, nos, RegraTrava{})
+			assentar(t, nos)
+			seqs := map[string]int64{}
+			for _, k := range ks {
+				nos[0].travar(t, k, vidNulo, reterAte(modoConf, daqui(48*time.Hour), false))
+				m, err := nos[0].lerObjeto(ctx, "bal", k, vidNulo)
+				if err != nil {
+					t.Fatal(err)
+				}
+				seqs[k] = m.seq()
+			}
+			nos = g.ligar(3, 0, 1, 2, 3)
+			assentar(t, nos)
+			for _, k := range ks {
+				if noDisco(t, nos, k, vidNulo, seqs[k]) == 0 {
+					t.Errorf("%s: a versão travada sumiu", k)
+				}
+				v := nos[0].por(t, k, "nova")
+				cod := nos[0].exclui(k, v, false)
+				if len(com) > 1 {
+					continue // a maioria tem a sobra: a travada fica guardada, e não volta a vigente
+				}
+				// Uma versão que sai devolve o lugar à travada, não à sobra.
+				espera(t, cod, "")
+				if m, err := nos[0].c.registro(ctx, "bal", k); err != nil || m.seq() != seqs[k] {
+					t.Errorf("%s: vigente %+v %v", k, m, err)
+				}
+			}
+			assentar(t, nos)
+		})
+	}
+}
+
 // Versão com id: a exclusão que falhou antes da trava está em todos os donos novos.
 func TestSobraNaoTiraVersaoTravada(t *testing.T) {
 	ctx := context.Background()

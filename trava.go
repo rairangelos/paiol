@@ -355,6 +355,35 @@ func (c *Cluster) nulaEmTodos(ctx context.Context, b, k string, seq int64) error
 	return nil
 }
 
+// nulaTravada troca n, a "null" mais nova, pela que a trava protege, se for
+// outra: n é então a sobra de uma gravação que falhou, e os donos da travada não
+// a aceitam como vigente.
+func (c *Cluster) nulaTravada(ctx context.Context, b, k string, n *Meta) (*Meta, error) {
+	if r, err := c.regraDe(ctx, b); err != nil || r == nil {
+		return n, err
+	}
+	reg, err := c.registro(ctx, bTravas, chaveVersao(b, k, vidNulo))
+	if err != nil || !reg.vivo() {
+		return n, err
+	}
+	t, err := reg.lerTrava()
+	if err != nil || t == nil || t.Apagada || t.Seq == n.seq() {
+		return n, err
+	}
+	var falha error
+	for _, no := range c.nos {
+		for _, id := range [][2]string{{bVersoes, reg.K}, {b, k}} {
+			x, err := c.noMeta(ctx, no, id[0], id[1])
+			if err != nil {
+				falha = errQuorum
+			} else if x.vivo() && x.versaoS3() == vidNulo && x.seq() == t.Seq {
+				return x.comoVersao(), nil
+			}
+		}
+	}
+	return n, falha
+}
+
 // autorizarExclusao marca a versão como Apagada, se a trava deixar. usou diz se
 // o balde ou a versão têm trava; sem ela não há o que marcar, nem pedido a mais
 // aos outros servidores. Se este ainda não souber que a trava foi ligada, quem
@@ -538,10 +567,12 @@ func (a *Armazem) conferirTrava(tx *bolt.Tx, m *Meta) error {
 		if certa && (!copiaProt || copia.seq() == m.Seq) && (!vigProt || vig.seq() == m.Seq) {
 			return nil
 		}
-		if !copiaProt && !vigProt && (t == nil || t.Seq != m.Seq) {
+		// A que nasceu travada só sai com a marca, mesmo já tendo a exclusão no registro.
+		nasceu := copia.vivo() && copia.seq() == m.Seq && len(copia.Dados) > 0
+		if !copiaProt && !vigProt && !nasceu && (t == nil || t.Seq != m.Seq) {
 			return nil
 		}
-		if copiaProt {
+		if copiaProt || nasceu {
 			// Passa à frente da exclusão recusada, para o reparo desfazê-la em
 			// quem a aceitou.
 			y := *copia
