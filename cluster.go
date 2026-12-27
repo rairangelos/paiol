@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -48,6 +49,8 @@ type Cluster struct {
 	viu         atomic.Pointer[map[string]string]
 	// sinais para a tela de estado
 	corrompidos atomic.Int64
+	perdidos    atomic.Int64 // conteúdos sem nenhuma cópia boa, na última volta do reparo
+	avisados    sync.Map     // os que já foram para os registros
 	ultReparo   atomic.Int64
 	// versiona diz o estado do versionamento de um balde ("" = nunca ligado).
 	// Sem "agora", a resposta pode ter alguns segundos.
@@ -55,6 +58,9 @@ type Cluster struct {
 }
 
 var errQuorum = errors.New("servidores insuficientes no ar para garantir a operação")
+
+// errPerdido diz que todos os servidores responderam, e nenhum tem o conteúdo bom.
+var errPerdido = fmt.Errorf("nenhum servidor tem uma cópia boa do conteúdo: %w", errQuorum)
 
 // Uma exclusão precisa ser lembrada por este tempo, para que um servidor que
 // ficou fora do ar não ressuscite o arquivo ao voltar.
@@ -120,6 +126,12 @@ type erroRemoto struct {
 }
 
 func (e *erroRemoto) Error() string { return fmt.Sprintf("servidor respondeu %d: %s", e.status, e.msg) }
+
+// ehErro é errors.Is que vale também para o erro que veio de outro servidor.
+func ehErro(err, alvo error) bool {
+	var re *erroRemoto
+	return errors.Is(err, alvo) || errors.As(err, &re) && re.msg == alvo.Error()
+}
 
 func (c *Cluster) assinar(metodo, uri, ts, sha string) string {
 	return hex.EncodeToString(hmac256(c.segredo, metodo+"\n"+uri+"\n"+ts+"\n"+sha))
@@ -441,7 +453,8 @@ func maisNovo(a, b *Meta) *Meta {
 	return a
 }
 
-// registro lê o registro mais novo, mesmo que seja uma exclusão.
+// registro lê o registro mais novo, mesmo que seja uma exclusão. Com
+// errMudanca, devolve também o que achou, para quem não depende da certeza.
 func (c *Cluster) registro(ctx context.Context, b, k string) (*Meta, error) {
 	if c.unico() {
 		return c.arm.meta(b, k)
@@ -479,11 +492,16 @@ func (c *Cluster) registro(ctx context.Context, b, k string) (*Meta, error) {
 	if ok < c.leitura() {
 		return nil, errQuorum
 	}
+	falhas := c.copias - ok
 	// Logo após incluir um servidor, o item pode ainda estar só no dono antigo.
 	if (m == nil || !certo) && len(ordem) > c.copias {
 		resto := ordem[c.copias:]
-		x, _ := consultar(resto, len(resto))
+		x, ok := consultar(resto, len(resto))
 		m = maisNovo(m, x)
+		falhas += len(resto) - ok
+	}
+	if !certo && (falhas >= c.escrita() || falhas > 0 && m == nil) {
+		return m, errMudanca
 	}
 	return m, nil
 }
@@ -550,16 +568,17 @@ func (c *Cluster) publicar(ctx context.Context, m *Meta, nos []*No, cond func(*M
 		defer t.Unlock()
 	}
 	ant, err := c.registro(ctx, m.B, m.K)
-	if err != nil {
+	incerto := errors.Is(err, errMudanca) // só atrapalha quem depende do que havia
+	if err != nil && (!incerto || cond != nil) {
 		return err
 	}
-	if est == "" && ant != nil && ant.Vid != "" {
+	if est == "" && (incerto || ant != nil && ant.Vid != "") {
 		// Outro servidor já grava versões aqui: o que este lembra do balde
 		// ficou velho. Uma exclusão sem marcador seria desfeita pelo reparo.
 		if est, err = c.estadoVersoesAgora(ctx, m.B); err != nil {
 			return err
 		}
-		if est == "" { // a mudança do balde ainda está a caminho da maioria
+		if est == "" && ant != nil && ant.Vid != "" { // a mudança do balde ainda está a caminho da maioria
 			est = versAtivo
 		}
 	}
@@ -588,7 +607,23 @@ func (c *Cluster) publicar(ctx context.Context, m *Meta, nos []*No, cond func(*M
 	if m.Vid != "" && m.Vid != vidNulo && ant.vivo() && ant.Vid == "" {
 		// O objeto de antes do versionamento vira a versão "null". Precisa
 		// estar a salvo na maioria antes de deixar de ser o vigente.
-		if err := c.espalhar(ctx, ant.comoVersao(), c.donos(m.B, m.K)); err != nil {
+		err := c.espalhar(ctx, ant.comoVersao(), c.donos(m.B, m.K))
+		if errors.Is(err, errPerdido) {
+			// Sem cópia boa, não há o que pôr a salvo, a não ser que o conteúdo
+			// falte porque outro já o trocou. O registro fica com quem o tem.
+			if x := c.emTodos(ctx, m.B, m.K); x != nil && x.V == ant.V {
+				err = nil
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if m.Vid != "" && m.Vid != vidNulo && ant != nil && ant.Del && ant.Vid == "" && !ant.deTroca() && !c.unico() {
+		// Foi apagado antes do versionamento. A marca sai do lugar agora, e um
+		// servidor que perdeu a exclusão faria da cópia velha a versão "null".
+		morta := &Meta{B: bVersoes, K: chaveVersao(m.B, m.K, vidNulo), V: ant.V, Vid: vidNulo, Seq: ant.seq(), Del: true, Mod: time.Now().UnixMilli()}
+		if err := c.espalhar(ctx, morta, c.donos(m.B, m.K)); err != nil {
 			return err
 		}
 	}
@@ -627,7 +662,7 @@ func (c *Cluster) espalhar(ctx context.Context, m *Meta, nos []*No) error {
 		c.pedirReparo()
 	}
 	if ok < c.escrita() {
-		if c.unico() && ult != nil {
+		if (c.unico() || errors.Is(ult, errPerdido)) && ult != nil {
 			return ult
 		}
 		return errQuorum
@@ -687,7 +722,7 @@ func (c *Cluster) mudarRegistro(ctx context.Context, b, k string, f func(vig *Me
 	donos := ordem[:c.copias]
 	certo := c.distribuido.Load()
 	if !certo && !c.mesmaLista(ctx) {
-		return errQuorum
+		return errMudanca
 	}
 	maior := ""
 	var mudos []*No // donos que não responderam à última rodada
@@ -765,7 +800,7 @@ func (c *Cluster) mudarRegistro(ctx context.Context, b, k string, f func(vig *Me
 			if m, err := c.noMeta(ctx, n, b, k); err == nil {
 				ant = maisNovo(ant, m)
 			} else if !certo {
-				return errQuorum // só ele pode saber que o registro existe
+				return errMudanca // só ele pode saber que o registro existe
 			}
 		}
 		if ant != nil && ant.V >= v {
@@ -802,8 +837,17 @@ func (c *Cluster) gravarRegistro(ctx context.Context, b, k string, dados any, co
 
 func (c *Cluster) apagar(ctx context.Context, b, k string) error {
 	if _, err := c.ler(ctx, b, k); errors.Is(err, errNaoExiste) {
-		return nil
-	} else if err != nil {
+		if c.unico() {
+			return nil
+		}
+		// Um só pode ter o registro: gravação sem maioria, ou conteúdo sem cópia
+		// boa. Ou a marca de uma exclusão que falhou: só vale com a maioria.
+		if m := c.emTodos(ctx, b, k); m == nil {
+			return nil
+		} else if m.Del {
+			return c.espalhar(context.WithoutCancel(ctx), m, c.donos(b, k))
+		}
+	} else if err != nil && !errors.Is(err, errMudanca) { // sem saber se existe, deixa a marca
 		return err
 	}
 	return c.publicar(ctx, &Meta{B: b, K: k, Del: true, Mod: time.Now().UnixMilli()}, c.donos(b, k), nil)
@@ -1044,7 +1088,7 @@ func (l *leitor) encher() error {
 		tam = l.m.Tam - l.bloco*tamBloco
 	}
 	cif := l.buf[:tam+tamTag]
-	ausente := true
+	ausente, mudo := true, false
 	for len(l.fontes) > 0 {
 		n := l.fontes[0]
 		var err error
@@ -1074,6 +1118,7 @@ func (l *leitor) encher() error {
 			return l.ctx.Err()
 		}
 		if !errors.Is(err, errNaoExiste) {
+			mudo = true
 			slog.Warn("cópia com problema, tentando outra", "servidor", n.url, "balde", l.m.B, "erro", err)
 			if errors.Is(err, errCorrompido) || err == io.EOF || err == io.ErrUnexpectedEOF {
 				l.c.corrompidos.Add(1)
@@ -1087,6 +1132,9 @@ func (l *leitor) encher() error {
 			l.atual = nil
 		}
 		l.fontes = l.fontes[1:]
+	}
+	if ausente && mudo { // quem não respondeu pode ter o conteúdo
+		return fmt.Errorf("%w: %w", errSemBlob, errQuorum)
 	}
 	if ausente {
 		return errSemBlob
@@ -1122,8 +1170,11 @@ func (c *Cluster) listar(ctx context.Context, b, prefixo, desde string, f func(*
 	return c.listarPag(ctx, b, prefixo, desde, 1000, f)
 }
 
-// listarPag começa com páginas de "pag" itens e cresce se precisar de mais.
+// listarPag começa com páginas de "pag" itens e cresce se precisar de mais. As
+// partes de um envio vão até o fim mesmo quando podem faltar itens: quem conclui
+// sabe quais procura. O erro sai do mesmo jeito.
 func (c *Cluster) listarPag(ctx context.Context, b, prefixo, desde string, pag int, f func(*Meta) (string, bool)) error {
+	var falta error
 	for ; ; pag = min(pag*4, 1000) {
 		rs := make([]respLista, len(c.nos))
 		es := make([]error, len(c.nos))
@@ -1155,8 +1206,13 @@ func (c *Cluster) listarPag(ctx context.Context, b, prefixo, desde string, pag i
 		// Todo item está em ao menos "escrita" servidores: até escrita-1
 		// ausentes, a lista ainda é completa. Antes de tudo chegar aos donos, um
 		// item pode estar em um só (veja distribuicao.go).
-		if falhas >= c.escrita() || falhas > 0 && !c.distribuido.Load() {
+		if falhas >= c.escrita() {
 			return errQuorum
+		}
+		if falhas > 0 && !c.distribuido.Load() {
+			if falta = errMudanca; b != bPartes {
+				return falta
+			}
 		}
 		ks := make([]string, 0, len(junto))
 		for k := range junto {
@@ -1172,14 +1228,14 @@ func (c *Cluster) listarPag(ctx context.Context, b, prefixo, desde string, pag i
 			}
 			pula, parar := f(junto[k])
 			if parar {
-				return nil
+				return falta
 			}
 			if pula != "" {
 				desde = pula
 			}
 		}
 		if fim {
-			return nil
+			return falta
 		}
 		desde = max(desde, prox)
 	}
@@ -1204,7 +1260,9 @@ type Estado struct {
 	Livre       int64  `json:"livre"`
 	Total       int64  `json:"total"`
 	Corrompidos int64  `json:"leituras_corrompidas"`
+	Perdidos    int64  `json:"sem_copia_boa"`
 	Reparo      int64  `json:"ultimo_reparo"`
+	Distribuido bool   `json:"distribuido"` // a última mudança de servidores terminou; falta em servidor desatualizado
 	Hora        int64  `json:"hora"`
 	Config      string `json:"config"`
 	Erro        string `json:"erro,omitempty"`
@@ -1227,7 +1285,7 @@ func (c *Cluster) estadoLocal() Estado {
 		e.Frios, e.FriosTam = c.arm.friosCache()
 		e.PoraoLivre, e.PoraoTotal = discoDe(c.arm.p.dir)
 	}
-	return Estado{Frios: e.Frios, FriosTam: e.FriosTam, PoraoLivre: e.PoraoLivre, PoraoTotal: e.PoraoTotal, Servidor: c.eu.url, NoAr: true, Livre: l, Total: t, Corrompidos: c.corrompidos.Load(), Reparo: c.ultReparo.Load(), Hora: time.Now().UnixMilli(), Config: c.config(), Versiona: true}
+	return Estado{Frios: e.Frios, FriosTam: e.FriosTam, PoraoLivre: e.PoraoLivre, PoraoTotal: e.PoraoTotal, Servidor: c.eu.url, NoAr: true, Livre: l, Total: t, Corrompidos: c.corrompidos.Load(), Perdidos: c.perdidos.Load(), Reparo: c.ultReparo.Load(), Distribuido: c.distribuido.Load(), Hora: time.Now().UnixMilli(), Config: c.config(), Versiona: true}
 }
 
 func (c *Cluster) estados(ctx context.Context) []Estado {
@@ -1275,8 +1333,7 @@ func (c *Cluster) saudavel(ctx context.Context) bool {
 // duas vezes o mesmo conteúdo: o vigente e a versão dele o dividem.
 func (c *Cluster) entregar(ctx context.Context, n *No, m *Meta) error {
 	err := c.noConfirmar(ctx, n, m)
-	var re *erroRemoto
-	if m.Blob == "" || c.unico() || !errors.Is(err, errSemBlob) && !(errors.As(err, &re) && re.msg == errSemBlob.Error()) {
+	if m.Blob == "" || c.unico() || !ehErro(err, errSemBlob) {
 		return err
 	}
 	levar := func(o *No) error {
@@ -1301,6 +1358,7 @@ func (c *Cluster) entregar(ctx context.Context, n *No, m *Meta) error {
 		}
 	}
 	err = errNaoExiste
+	perdido := true
 	for _, o := range fontes {
 		if o == n {
 			continue
@@ -1311,7 +1369,11 @@ func (c *Cluster) entregar(ctx context.Context, n *No, m *Meta) error {
 		}
 		if !errors.Is(e, errNaoExiste) {
 			err = e
+			perdido = perdido && (ehErro(e, errCorrompido) || o.local && errors.Is(e, syscall.EIO))
 		}
+	}
+	if perdido {
+		return errPerdido
 	}
 	return err
 }
@@ -1321,7 +1383,15 @@ func (c *Cluster) entregar(ctx context.Context, n *No, m *Meta) error {
 func (c *Cluster) reparar(ctx context.Context) (enviados int, completo bool) {
 	inicio := c.distribuicoes(ctx)
 	completo = true
-	conf := &conferente{c: c, ctx: ctx}
+	perdidos := map[string]bool{}
+	perdeu := func(m *Meta) {
+		perdidos[m.Blob] = true
+		if _, ja := c.avisados.LoadOrStore(m.Blob, true); !ja {
+			b, k := origem(m.B, m.K)
+			slog.Error("arquivo sem nenhuma cópia boa", "balde", b, "objeto", k, "versao", m.Vid)
+		}
+	}
+	conf := &conferente{c: c, ctx: ctx, perdeu: perdeu}
 	err := c.arm.percorrer(500, func(ms []*Meta) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -1349,7 +1419,7 @@ func (c *Cluster) reparar(ctx context.Context) (enviados int, completo bool) {
 			}
 		}
 		for i, m := range ms {
-			velha := m.Del && time.Since(m.hora()) > vidaExclusao
+			velha := m.Del && time.Since(m.hora()) > vidaExclusao && c.distribuido.Load()
 			todos, souDono := true, false
 			for _, n := range donos[i] {
 				if n.local {
@@ -1362,10 +1432,31 @@ func (c *Cluster) reparar(ctx context.Context) (enviados int, completo bool) {
 					continue
 				}
 				v := mapa[[2]string{m.B, m.K}]
-				if v >= m.V || (v == "" && velha) {
+				falta := v < m.V && !(v == "" && velha)
+				var err error
+				if v > m.V && m.vivo() && m.Vid == "" && m.B != bVersoes && !interno(m.B) {
+					// Quem o trocou pode não tê-lo visto.
+					var x *Meta
+					x, err = c.noMeta(ctx, n, m.B, m.K)
+					falta = m.viraNula(x)
+				}
+				if err == nil && !falta {
 					continue
 				}
-				if err := c.entregar(ctx, n, m); err != nil {
+				if err == nil {
+					err = c.entregar(ctx, n, m)
+				}
+				if ehErro(err, errVersaoApagada) {
+					continue // lá se sabe que esta versão foi apagada
+				}
+				if errors.Is(err, errPerdido) {
+					if x, e := c.arm.meta(m.B, m.K); e == nil && x != nil && x.V == m.V {
+						perdeu(m)
+						todos = false
+						continue
+					}
+				}
+				if err != nil {
 					// O item pode ter mudado enquanto isso; a próxima rodada resolve.
 					todos, completo = false, false
 					if !errors.Is(err, errNaoExiste) {
@@ -1384,6 +1475,9 @@ func (c *Cluster) reparar(ctx context.Context) (enviados int, completo bool) {
 	})
 	if err == nil {
 		err = conf.fechar()
+	}
+	if err == nil {
+		c.perdidos.Store(int64(len(perdidos)))
 	}
 	if err != nil {
 		slog.Warn("reparo interrompido", "erro", err)

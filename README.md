@@ -123,7 +123,7 @@ alias paiol='sudo docker compose --project-directory ~/paiol exec paiol /paiol' 
 
 | Comando | O que faz |
 |---|---|
-| `paiol estado` | servidores no ar e espaço em disco |
+| `paiol estado` | servidores no ar, espaço em disco, arquivos sem cópia boa e, em cluster, se a mudança de servidores terminou |
 | `paiol balde criar NOME` | cria um balde |
 | `paiol balde listar` | mostra os baldes e quais são públicos |
 | `paiol balde publico NOME` | qualquer um com o link pode baixar |
@@ -224,11 +224,13 @@ Com 3 ou mais servidores, cada arquivo fica em 3 deles. Um pode cair sem parar l
 2. Em cada um, use `implantar/cluster/docker-compose.yml` e preencha o `.env` como explicado no topo do arquivo.
 3. Distribua o acesso com um balanceador de carga na frente. Qualquer servidor atende qualquer pedido; `/_paiol/saude` responde 200 quando está tudo bem.
 
-**Mais servidores depois:** acrescente o endereço em `PAIOL_SERVIDORES` em todos e reinicie todos juntos. Os arquivos se redistribuem sozinhos. Faça isso com todos no ar e um de cada vez.
+**Mais servidores depois:** acrescente **um servidor por mudança**. Com todos no ar, ponha o endereço dele em `PAIOL_SERVIDORES` em todos, inclusive no novo, e reinicie todos juntos: a lista precisa ser a mesma em todos. Os arquivos se redistribuem sozinhos. Para acrescentar outro, espere `paiol estado` mostrar `Mudança de servidores: terminada`.
 
-**De um servidor para cluster:** o servidor original mantém a pasta de dados e as mesmas chaves; os novos começam vazios. Mantenha o original no ar até o reparo terminar (acompanhe `reparo` nos registros): até lá, só ele tem os arquivos antigos. O mesmo vale ao acrescentar, retirar ou atualizar servidores: até aparecer `todos os registros chegaram aos servidores certos` nos registros de todos, listar arquivos e criar, remover ou configurar um balde com algum servidor fora do ar respondem erro 503.
+**De um servidor para cluster:** o servidor original mantém a pasta de dados e as mesmas chaves; os novos começam vazios. Mantenha o original no ar até `paiol estado` mostrar `Mudança de servidores: terminada`: até lá, só ele tem os arquivos antigos.
 
-**Retirar um servidor:** tire o endereço da lista nos que ficam e reinicie-os. Retire um por vez e espere o reparo terminar (acompanhe `reparo` nos registros) antes do próximo.
+**Enquanto a mudança não termina:** depois de criar o cluster, acrescentar, retirar ou esvaziar um servidor, `paiol estado` mostra `Mudança de servidores: em andamento`. Com todos no ar, tudo funciona. Se um cair, ler e gravar arquivos continua funcionando, mas respondem erro 503, em vez de uma resposta incompleta ou errada: listar; criar, remover ou configurar um balde; e o que depende de saber que um arquivo não existe, como baixar um que só o servidor fora do ar pode ter ou apagar uma versão. Traga o servidor de volta. Tire-o da lista só se ele não for voltar: o que só ele tinha se perde.
+
+**Retirar um servidor:** com todos no ar (se algum esteve fora há pouco, espere 10 minutos, para ele receber o que perdeu), tire o endereço da lista nos que ficam e reinicie-os. Retire um por vez e espere `Mudança de servidores: terminada` em `paiol estado` antes do próximo.
 
 | Servidores | Cópias | Pode cair | Espaço útil |
 |---|---|---|---|
@@ -266,7 +268,14 @@ git pull
 sudo ./instalar.sh
 ```
 
-O instalador já traz suas respostas anteriores: é só confirmar com Enter. Os arquivos ficam no lugar, e o serviço para por alguns segundos. Em cluster, atualize todos os servidores no mesmo momento. Até a maioria estar atualizada, criar, remover ou configurar um balde responde erro 503; ler e gravar arquivos continua funcionando. Não volte para uma versão anterior depois de usar o Porão, porque ela não enxerga os arquivos que estão no HD, nem depois de ligar o [versionamento](#versões-desfazer-uma-troca-ou-exclusão) em algum balde, porque ela pode apagar versões guardadas. Uma versão anterior também não conhece as [etiquetas](#etiquetas-organizar-arquivos-e-baldes): elas podem se perder.
+O instalador já traz suas respostas anteriores: é só confirmar com Enter. Os arquivos ficam no lugar, e o serviço para por alguns segundos. Não volte para uma versão anterior depois de usar o Porão, porque ela não enxerga os arquivos que estão no HD, nem depois de ligar o [versionamento](#versões-desfazer-uma-troca-ou-exclusão) em algum balde, porque ela pode apagar versões guardadas. Uma versão anterior também não conhece as [etiquetas](#etiquetas-organizar-arquivos-e-baldes): elas podem se perder.
+
+**Em cluster**, atualize um servidor por vez, sem parar no meio, e espere cada um aparecer no ar em `paiol estado` antes do próximo. Com 3 ou mais servidores, ler e gravar arquivos funciona o tempo todo. Vindo da versão 0.2 ou anterior, até todos estarem atualizados:
+
+- criar, remover ou configurar um balde pode responder erro 503;
+- listar arquivos em um servidor já atualizado responde erro 503 enquanto outro está fora do ar, ou seja, pelos segundos que cada um leva para reiniciar, e até 3 segundos depois.
+
+Depois do último, espere `paiol estado` mostrar `Mudança de servidores: terminada` antes de desligar outro servidor. Com poucos arquivos leva cerca de um minuto; com muitos, o tempo de o reparo conferir todos. Isso acontece uma vez só: nas próximas atualizações, um servidor fora não atrapalha a listagem.
 
 ## Resolver problemas
 
@@ -284,7 +293,8 @@ sudo docker compose logs --tail 50 paiol
 | `RequestTimeTooSkewed` | relógio errado no cliente ou no servidor; ative o NTP |
 | O cliente procura `balde.arquivos.exemplo.com.br` | ligue o modo "path style" no cliente, como nos exemplos de [Usar](#usar) |
 | `InsufficientStorage` | disco cheio; o Paiol reserva 1 GB (`PAIOL_MIN_LIVRE_MB`) |
-| `ServiceUnavailable` | em cluster, há servidores demais fora do ar: `paiol estado` |
+| `ServiceUnavailable` | em cluster, há servidores demais fora do ar, ou um só fora antes de a mudança de servidores terminar: `paiol estado` |
+| `arquivos sem nenhuma cópia boa`, em `paiol estado` | o conteúdo se estragou em todos os servidores que o tinham. Os registros do servidor dessa linha dizem o balde e o nome (`arquivo sem nenhuma cópia boa`). Envie o arquivo de novo ou apague-o; o resto não é afetado. Não retire esse servidor antes. Depois de uma mudança de servidores, baixá-lo pode responder que ele não existe |
 | "PAIOL_CHAVE_MESTRA diferente" | o `.env` não é o original; restaure a sua cópia |
 | "O HD está montado?" | monte o HD do Porão e rode `sudo docker compose up -d` |
 | HTTPS não funciona | confira se o domínio aponta para o servidor, as portas 80 e 443 e `sudo docker compose logs caddy` |

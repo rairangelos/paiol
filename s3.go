@@ -1481,6 +1481,8 @@ func (s *Servidor) enviarParte(w http.ResponseWriter, r *http.Request, balde, ch
 	return nil
 }
 
+// partes devolve as partes de um envio. Com errMudanca, são as que se acharam, e
+// pode haver outras só em um servidor fora do ar.
 func (s *Servidor) partes(ctx context.Context, id string) (map[int]*Meta, []int, error) {
 	r, ns := map[int]*Meta{}, []int{}
 	err := s.c.listar(ctx, bPartes, id+"/", "", func(m *Meta) (string, bool) {
@@ -1494,11 +1496,16 @@ func (s *Servidor) partes(ctx context.Context, id string) (map[int]*Meta, []int,
 	return r, ns, err
 }
 
+// limparEnvio apaga o envio e as partes que achar. O que faltar, limparEnvios leva.
 func (s *Servidor) limparEnvio(ctx context.Context, b, k, id string) error {
 	if err := s.c.apagar(ctx, bEnvios, chaveEnvio(b, k, id)); err != nil {
 		return err
 	}
 	ps, _, err := s.partes(ctx, id)
+	if errors.Is(err, errMudanca) {
+		slog.Warn("podem ter sobrado partes do envio, que serão limpas depois", "envio", id)
+		err = nil
+	}
 	for _, p := range ps {
 		if e := s.c.apagar(ctx, p.B, p.K); e != nil {
 			err = e
@@ -1597,9 +1604,9 @@ func (s *Servidor) concluirEnvio(w http.ResponseWriter, r *http.Request, balde, 
 	if err != nil {
 		return err
 	}
-	tem, _, err := s.partes(r.Context(), id)
-	if err != nil {
-		return err
+	tem, _, falta := s.partes(r.Context(), id)
+	if falta != nil && !errors.Is(falta, errMudanca) {
+		return falta
 	}
 	var ps []*Meta
 	var total int64
@@ -1609,6 +1616,9 @@ func (s *Servidor) concluirEnvio(w http.ResponseWriter, r *http.Request, balde, 
 			return eOrdemPartes
 		}
 		m := tem[x.PartNumber]
+		if m == nil && falta != nil {
+			return falta
+		}
 		if m == nil || strings.Trim(x.ETag, `"`) != m.ETag {
 			return eParte
 		}

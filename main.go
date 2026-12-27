@@ -484,15 +484,25 @@ func comando(args []string) error {
 			return err
 		}
 		fmt.Fprintln(tab, "SERVIDOR\tNO AR\tLIVRE\tTOTAL\tOBSERVAÇÃO")
+		mudanca := "terminada"
 		for _, e := range es {
 			obs, ar := e.Erro, "não"
 			if e.NoAr {
 				ar = "sim"
+				if !e.Distribuido {
+					mudanca = "em andamento. Até terminar, deixe todos no ar, com a mesma lista e a mesma versão do Paiol."
+				}
 			}
 			if e.Corrompidos > 0 {
 				obs += fmt.Sprintf(" %d leituras com cópia danificada", e.Corrompidos)
 			}
+			if e.Perdidos > 0 {
+				obs += fmt.Sprintf(" %d arquivos sem nenhuma cópia boa (veja os registros)", e.Perdidos)
+			}
 			fmt.Fprintf(tab, "%s\t%s\t%.1f GB\t%.1f GB\t%s\n", e.Servidor, ar, float64(e.Livre)/1e9, float64(e.Total)/1e9, obs)
+		}
+		if len(es) > 1 {
+			fmt.Fprintln(tab, "\nMudança de servidores:", mudanca)
 		}
 	case "balde listar":
 		var bs []infoBalde
