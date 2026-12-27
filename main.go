@@ -163,7 +163,11 @@ func montar(cfg *Config) (*Servidor, error) {
 			return falha(fmt.Errorf("este servidor ficou %d dias fora do ar e poderia ressuscitar arquivos apagados. Esvazie a pasta %s e inicie de novo: os outros servidores vão recriar as cópias", int(fora.Hours()/24), cfg.Dados))
 		}
 	}
-	return novoServidor(cfg, novoCluster(cfg.Servidores, cfg.Eu, cfg.Copias, arm, cfg.Mestra)), nil
+	c := novoCluster(cfg.Servidores, cfg.Eu, cfg.Copias, arm, cfg.Mestra)
+	if err := c.lerDistribuicao(); err != nil {
+		return falha(err)
+	}
+	return novoServidor(cfg, c), nil
 }
 
 func servir() error {

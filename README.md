@@ -204,7 +204,7 @@ Com 3 ou mais servidores, cada arquivo fica em 3 deles. Um pode cair sem parar l
 
 **Mais servidores depois:** acrescente o endereço em `PAIOL_SERVIDORES` em todos e reinicie todos juntos. Os arquivos se redistribuem sozinhos. Faça isso com todos no ar e um de cada vez.
 
-**De um servidor para cluster:** o servidor original mantém a pasta de dados e as mesmas chaves; os novos começam vazios. Mantenha o original no ar até o reparo terminar (acompanhe `reparo` nos registros): até lá, só ele tem os arquivos antigos.
+**De um servidor para cluster:** o servidor original mantém a pasta de dados e as mesmas chaves; os novos começam vazios. Mantenha o original no ar até o reparo terminar (acompanhe `reparo` nos registros): até lá, só ele tem os arquivos antigos. O mesmo vale ao acrescentar, retirar ou atualizar servidores: até aparecer `todos os registros chegaram aos servidores certos` nos registros de todos, listar arquivos e criar, remover ou configurar um balde com algum servidor fora do ar respondem erro 503.
 
 **Retirar um servidor:** tire o endereço da lista nos que ficam e reinicie-os. Retire um por vez e espere o reparo terminar (acompanhe `reparo` nos registros) antes do próximo.
 
