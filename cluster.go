@@ -648,8 +648,13 @@ func (c *Cluster) publicar(ctx context.Context, m *Meta, nos []*No, cond func(*M
 		// Foi apagado antes do versionamento. A marca sai do lugar agora, e um
 		// servidor que perdeu a exclusão faria da cópia velha a versão "null".
 		morta := &Meta{B: bVersoes, K: chaveVersao(m.B, m.K, vidNulo), V: ant.V, Vid: vidNulo, Seq: ant.seq(), Del: true, Mod: time.Now().UnixMilli()}
-		if err := c.espalhar(ctx, morta, c.donos(m.B, m.K)); err != nil {
+		// Mas se a marca é a sobra de uma exclusão que falhou, há uma "null" viva.
+		if x, err := c.nula(ctx, m.B, m.K); err != nil && !errors.Is(err, errMudanca) {
 			return err
+		} else if !x.vivo() {
+			if err := c.espalhar(ctx, morta, c.donos(m.B, m.K)); err != nil {
+				return err
+			}
 		}
 	}
 	if err := c.espalhar(ctx, m, nos); err != nil || c.unico() {
@@ -1488,11 +1493,26 @@ func (c *Cluster) reparar(ctx context.Context) (enviados int, completo bool) {
 					x, err = c.noMeta(ctx, n, m.B, m.K)
 					falta = m.viraNula(x)
 				}
+				// A V mais nova lá pode ser de uma sobra: a versão travada precisa
+				// estar lá de verdade antes de sair daqui.
+				prot := false
+				if err == nil && !falta && v > m.V && m.vivo() && (m.B == bVersoes || m.Vid == "" && !interno(m.B)) {
+					if prot, err = c.arm.temProtegida(m); err == nil && prot {
+						var tem bool
+						tem, err = c.temTravada(ctx, n, m)
+						falta = !tem
+					}
+				}
 				if err == nil && !falta {
 					continue
 				}
 				if err == nil {
-					err = c.entregar(ctx, n, m)
+					if err = c.entregar(ctx, n, m); err == nil && prot {
+						var tem bool
+						if tem, err = c.temTravada(ctx, n, m); err == nil && !tem {
+							err = errTravada
+						}
+					}
 				}
 				if ehErro(err, errVersaoApagada) {
 					continue // lá se sabe que esta versão foi apagada

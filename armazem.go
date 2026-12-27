@@ -231,6 +231,10 @@ func (a *Armazem) aplicar(tx *bolt.Tx, m *Meta) (mexidos []*Meta, recusado, err 
 	} else if err != nil {
 		return nil, nil, err
 	}
+	prot, err := protegida(tx, m)
+	if err != nil {
+		return nil, nil, err
+	}
 	if m.B != bVersoes && !m.Del && !interno(b) {
 		// Uma versão apagada de vez não volta como vigente.
 		x, err := lerIdx(tx, chaveIdx(bVersoes, chaveVersao(b, k, m.versaoS3())))
@@ -238,10 +242,20 @@ func (a *Armazem) aplicar(tx *bolt.Tx, m *Meta) (mexidos []*Meta, recusado, err 
 			return nil, nil, err
 		}
 		if x != nil && x.Del && m.seq() <= x.Seq {
-			return mexidos, errVersaoApagada, nil
+			certa, err := x.exclusaoCerta(m.seq())
+			if err != nil {
+				return nil, nil, err
+			}
+			if !prot || certa {
+				return mexidos, errVersaoApagada, nil
+			}
 		}
 	}
-	x, entrou, err := a.trocarRegistro(tx, m)
+	por := a.trocarRegistro
+	if m.B == bVersoes && !m.Del {
+		por = a.porVersao
+	}
+	x, entrou, err := por(tx, m)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -249,11 +263,12 @@ func (a *Armazem) aplicar(tx *bolt.Tx, m *Meta) (mexidos []*Meta, recusado, err 
 	// Quem gravou por cima pode não ter visto o objeto de antes do versionamento
 	// que está aqui, ou que chega agora, atrasado.
 	antigo := x
-	if m.viraNula(x) {
+	atrasado := m.viraNula(x) || prot && m.Vid == "" && x != nil && x.Del && x.V > m.V
+	if atrasado {
 		antigo = m
 	}
-	if m.viraNula(x) || x.viraNula(m) {
-		if x, _, err = a.trocarRegistro(tx, antigo.comoVersao()); err != nil {
+	if atrasado || x.viraNula(m) {
+		if x, _, err = a.porVersao(tx, antigo.comoVersao()); err != nil {
 			return nil, nil, err
 		}
 		mexidos = append(mexidos, x)
@@ -261,7 +276,7 @@ func (a *Armazem) aplicar(tx *bolt.Tx, m *Meta) (mexidos []*Meta, recusado, err 
 	if m.B != bVersoes && m.Vid != "" {
 		// Mesmo com o vigente já mais novo, a versão entra: de duas gravações
 		// simultâneas, nenhuma se perde.
-		if x, _, err = a.trocarRegistro(tx, m.comoVersao()); err != nil {
+		if x, _, err = a.porVersao(tx, m.comoVersao()); err != nil {
 			return nil, nil, err
 		}
 		mexidos = append(mexidos, x)
@@ -316,6 +331,9 @@ func (a *Armazem) prometer(b, k, v string) (r respPromessa, err error) {
 }
 
 func (a *Armazem) aceitar(m *Meta) (r respPromessa, err error) {
+	if m.B == bVersoes || !interno(m.B) {
+		return r, errors.New("este registro só entra por confirmar") // lá se confere a trava
+	}
 	err = a.db.Update(func(tx *bolt.Tx) error {
 		id := chaveIdx(m.B, m.K)
 		// A promessa é conferida mesmo se o registro já estiver aqui: o reparo
@@ -397,6 +415,9 @@ func (a *Armazem) descartar(b, k, versao string) error {
 		}
 		var x Meta
 		if err := json.Unmarshal(v, &x); err != nil || x.V != versao {
+			return err
+		}
+		if segura, err := seguraTrava(tx, &x); err != nil || segura {
 			return err
 		}
 		if err := bk.Delete(id); err != nil {

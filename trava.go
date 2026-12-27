@@ -99,6 +99,20 @@ func travaDaVersao(reg, m *Meta) (Trava, error) {
 	return *t, nil
 }
 
+// outraTravada devolve erro se o registro protege outro conteúdo da "null", e não
+// m. A "null" lida pode ser a sobra de um servidor que voltou para a lista, e a
+// travada ser a que os outros guardam: mexer no registro por uma solta a outra.
+func outraTravada(reg, m *Meta, hora time.Time, fura bool) error {
+	if !reg.vivo() {
+		return nil
+	}
+	t, err := reg.lerTrava()
+	if err != nil || t == nil || t.Apagada || t.Seq == m.seq() {
+		return err
+	}
+	return t.impede(hora, fura)
+}
+
 func (t *Trava) retida(hora time.Time) bool { return t.Modo != "" && t.Ate > hora.UnixMilli() }
 
 // impede devolve erro se a versão não puder ser apagada. fura é o administrador
@@ -248,6 +262,9 @@ func (c *Cluster) mudarTrava(ctx context.Context, b, k, vid string, f func(t *Tr
 		if t.Apagada {
 			return nil, eSendoApagada
 		}
+		if outraTravada(reg, m, hora, false) != nil {
+			return nil, eNullOcupada
+		}
 		if err := f(&t, hora); err != nil {
 			return nil, err
 		}
@@ -371,15 +388,9 @@ func (c *Cluster) autorizarExclusao(ctx context.Context, m *Meta, fura bool) (us
 		if err != nil {
 			return nil, err
 		}
-		if reg.vivo() && !t.Apagada {
-			// A "null" lida pode ser a sobra de um servidor que voltou para a lista,
-			// e a travada ser outra, que os donos guardam: apagar uma leva a outra.
-			if o, err := reg.lerTrava(); err != nil {
+		if !t.Apagada {
+			if err := outraTravada(reg, m, hora, fura); err != nil {
 				return nil, err
-			} else if o != nil && !o.Apagada {
-				if err := o.impede(hora, fura); err != nil {
-					return nil, err
-				}
 			}
 		}
 		if !t.Apagada {
@@ -443,70 +454,213 @@ func (c *Cluster) sumiuDeTodos(ctx context.Context, chave string) bool {
 
 // ---------- disco ----------
 
+// travaViva lê a trava guardada aqui para uma versão; nil se não houver ou se a
+// exclusão dela já foi autorizada.
+func travaViva(tx *bolt.Tx, b, k, vid string) (*Trava, error) {
+	reg, err := lerIdx(tx, chaveIdx(bTravas, chaveVersao(b, k, vid)))
+	if err != nil || !reg.vivo() {
+		return nil, err
+	}
+	t, err := reg.lerTrava()
+	if err != nil || t == nil || t.Apagada {
+		return nil, err
+	}
+	return t, nil
+}
+
+// protegida diz se a trava é deste conteúdo, tenha ela nascido com ele ou não.
+// Não olha o prazo: em balde com trava, exclusão certa vem sempre marcada.
+func protegida(tx *bolt.Tx, m *Meta) (bool, error) {
+	if !m.vivo() {
+		return false, nil
+	}
+	b, k := origem(m.B, m.K)
+	if interno(b) {
+		return false, nil
+	}
+	reg, err := lerIdx(tx, chaveIdx(bTravas, chaveVersao(b, k, m.versaoS3())))
+	if err != nil {
+		return false, err
+	}
+	if reg.vivo() {
+		t, err := reg.lerTrava()
+		return t != nil && !t.Apagada && t.Seq == m.seq(), err
+	}
+	return len(m.Dados) > 0, nil
+}
+
+// exclusaoCerta diz se m é a exclusão, já autorizada, da versão de ordem seq.
+func (m *Meta) exclusaoCerta(seq int64) (bool, error) {
+	if m == nil || !m.Del || m.B != bVersoes || m.Seq != seq {
+		return false, nil
+	}
+	t, err := m.lerTrava()
+	return t != nil && t.Apagada, err
+}
+
 // conferirTrava é a última barreira, em cada servidor, para o que não passou
-// por autorizarExclusao: um servidor desatualizado, ou um que leu o balde antes
-// de a trava ser ligada e só agora terminou. Não olha o prazo: em balde com
-// trava, exclusão certa vem sempre marcada.
+// por autorizarExclusao: um servidor desatualizado, um que leu o balde antes de a
+// trava ser ligada e só agora terminou, ou a sobra de uma exclusão que falhou. O
+// que se apaga pode ser outro conteúdo da "null"; o que conta é o que está aqui.
 func (a *Armazem) conferirTrava(tx *bolt.Tx, m *Meta) error {
 	b, k := origem(m.B, m.K)
 	if interno(b) {
 		return nil
 	}
-	travada := func(x *Meta) (*Trava, error) {
-		reg, err := lerIdx(tx, chaveIdx(bTravas, chaveVersao(b, k, x.versaoS3())))
-		if err != nil || !reg.vivo() {
-			return nil, err
-		}
-		t, err := reg.lerTrava()
-		if err != nil || t == nil || t.Apagada {
-			return nil, err
-		}
-		return t, nil
+	copia, err := lerIdx(tx, chaveIdx(bVersoes, chaveVersao(b, k, m.versaoS3())))
+	if err != nil {
+		return err
+	}
+	vig, err := lerIdx(tx, chaveIdx(b, k))
+	if err != nil {
+		return err
+	}
+	copiaProt, err := protegida(tx, copia)
+	if err != nil {
+		return err
 	}
 	switch {
 	case m.B == bVersoes && m.Del:
-		if t, err := m.lerTrava(); err != nil || t != nil && t.Apagada {
-			return err
-		}
-		x, err := lerIdx(tx, chaveIdx(m.B, m.K))
+		t, err := travaViva(tx, b, k, m.Vid)
 		if err != nil {
 			return err
 		}
-		t, err := travada(m)
+		vigProt := false // o vigente pode ser a única cópia dela
+		if vig.vivo() && vig.versaoS3() == m.Vid {
+			if vigProt, err = protegida(tx, vig); err != nil {
+				return err
+			}
+		}
+		certa, err := m.exclusaoCerta(m.Seq)
 		if err != nil {
 			return err
 		}
-		if (t == nil || t.Seq != m.Seq) && !(x.vivo() && x.seq() == m.Seq && len(x.Dados) > 0) {
+		if certa && (!copiaProt || copia.seq() == m.Seq) && (!vigProt || vig.seq() == m.Seq) {
 			return nil
 		}
-		if x.vivo() {
+		if !copiaProt && !vigProt && (t == nil || t.Seq != m.Seq) {
+			return nil
+		}
+		if copiaProt {
 			// Passa à frente da exclusão recusada, para o reparo desfazê-la em
 			// quem a aceitou.
-			y := *x
-			y.V = max(x.V, versaoTroca(m.V))
+			y := *copia
+			y.V = max(copia.V, versaoTroca(m.V))
 			if _, _, err := a.trocarRegistro(tx, &y); err != nil {
 				return err
 			}
 		}
 		return errTravada
-	case m.deTroca(): // o que houver aqui de antes do versionamento vira a "null"
+	case m.B != bVersoes && vig.viraNula(m): // o que houver aqui de antes do versionamento vira a "null"
+		return conferirNula(tx, b, k, vig)
+	case m.deTroca():
 		return nil
 	case m.Del: // o objeto de antes do versionamento pode não ter outra cópia
-		x, err := lerIdx(tx, chaveIdx(m.B, m.K))
-		if err != nil || !x.vivo() || x.Vid != "" {
-			return err
+		if !vig.vivo() || vig.Vid != "" {
+			return nil
 		}
-		if t, err := travada(x); err != nil || t == nil || t.Seq != x.seq() {
+		if p, err := protegida(tx, vig); err != nil || !p {
 			return err
 		}
 		return errTravada
 	case m.versaoS3() == vidNulo:
-		if t, err := travada(m); err != nil || t == nil || t.Seq == m.seq() {
+		t, err := travaViva(tx, b, k, vidNulo)
+		if err != nil {
 			return err
 		}
-		return errTravada
+		if t != nil && t.Seq != m.seq() {
+			return errTravada
+		}
+		return conferirNula(tx, b, k, m)
 	}
 	return nil
+}
+
+// conferirNula recusa que m e outra "null" guardada aqui disputem o lugar, se uma
+// delas está travada: nenhuma das duas se perde.
+func conferirNula(tx *bolt.Tx, b, k string, m *Meta) error {
+	x, err := lerIdx(tx, chaveIdx(bVersoes, chaveVersao(b, k, vidNulo)))
+	if err != nil || !x.vivo() || x.seq() == m.seq() {
+		return err
+	}
+	for _, y := range []*Meta{x, m} {
+		if p, err := protegida(tx, y); err != nil {
+			return err
+		} else if p {
+			return errTravada
+		}
+	}
+	return nil
+}
+
+// porVersao põe uma versão em _versoes. A protegida passa à frente de uma
+// exclusão sem autorização que tenha chegado antes dela.
+func (a *Armazem) porVersao(tx *bolt.Tx, m *Meta) (*Meta, bool, error) {
+	x, err := lerIdx(tx, chaveIdx(m.B, m.K))
+	if err != nil {
+		return nil, false, err
+	}
+	if x != nil && x.Del && x.V >= m.V {
+		p, err := protegida(tx, m)
+		if err != nil {
+			return nil, false, err
+		}
+		certa, err := x.exclusaoCerta(m.seq())
+		if err != nil {
+			return nil, false, err
+		}
+		if p && !certa {
+			y := *m
+			y.V = versaoTroca(x.V)
+			m = &y
+		}
+	}
+	return a.trocarRegistro(tx, m)
+}
+
+func (a *Armazem) temProtegida(m *Meta) (p bool, err error) {
+	err = a.db.View(func(tx *bolt.Tx) (err error) { p, err = protegida(tx, m); return })
+	return
+}
+
+// seguraTrava diz se o registro de trava ainda protege algo guardado aqui: ele só
+// sai deste servidor depois da versão.
+func seguraTrava(tx *bolt.Tx, reg *Meta) (bool, error) {
+	if reg.B != bTravas || !reg.vivo() {
+		return false, nil
+	}
+	b, k := origem(reg.B, reg.K)
+	for _, id := range [][]byte{chaveIdx(bVersoes, reg.K), chaveIdx(b, k)} {
+		m, err := lerIdx(tx, id)
+		if err != nil {
+			return true, err
+		}
+		if m.vivo() && chaveVersao(b, k, m.versaoS3()) == reg.K {
+			if p, err := protegida(tx, m); err != nil || p {
+				return true, err
+			}
+		}
+	}
+	return false, nil
+}
+
+// temTravada diz se n já tem a versão protegida m, ou sabe que ela foi apagada com
+// autorização. Uma V mais nova lá não basta: pode ser a de uma sobra.
+func (c *Cluster) temTravada(ctx context.Context, n *No, m *Meta) (bool, error) {
+	b, k := origem(m.B, m.K)
+	for _, id := range [][2]string{{bVersoes, chaveVersao(b, k, m.versaoS3())}, {b, k}} {
+		x, err := c.noMeta(ctx, n, id[0], id[1])
+		if err != nil {
+			return false, err
+		}
+		if x.vivo() && x.versaoS3() == m.versaoS3() && x.seq() == m.seq() {
+			return true, nil
+		}
+		if certa, err := x.exclusaoCerta(m.seq()); err != nil || certa {
+			return certa, err
+		}
+	}
+	return false, nil
 }
 
 // ---------- API ----------
