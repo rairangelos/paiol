@@ -371,6 +371,17 @@ func (c *Cluster) autorizarExclusao(ctx context.Context, m *Meta, fura bool) (us
 		if err != nil {
 			return nil, err
 		}
+		if reg.vivo() && !t.Apagada {
+			// A "null" lida pode ser a sobra de um servidor que voltou para a lista,
+			// e a travada ser outra, que os donos guardam: apagar uma leva a outra.
+			if o, err := reg.lerTrava(); err != nil {
+				return nil, err
+			} else if o != nil && !o.Apagada {
+				if err := o.impede(hora, fura); err != nil {
+					return nil, err
+				}
+			}
+		}
 		if !t.Apagada {
 			if err := t.impede(hora, fura); err != nil {
 				return nil, err

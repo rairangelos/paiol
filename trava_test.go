@@ -1731,3 +1731,57 @@ func TestTravadaDeAntesViraNull(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Um servidor retirado volta para a lista com o disco de antes, onde há uma
+// gravação que falhou, mais nova que a "null" travada: apagar uma não leva a outra.
+func TestRetiradoQueVoltaNaoLevaATravada(t *testing.T) {
+	ctx := context.Background()
+	for _, porCima := range []bool{false, true} {
+		g := novoGrupo(t, 3)
+		nos := g.ligar(3, 0, 1, 2)
+		if err := nos[0].criarBaldeNome(ctx, "bal"); err != nil {
+			t.Fatal(err)
+		}
+		assentar(t, nos)
+		ks := make([]string, 12)
+		for i := range ks {
+			ks[i] = fmt.Sprint("k", i)
+			nos[1].por(t, ks[i], "travada")
+		}
+		for _, n := range nos[1:] {
+			n.filtro.Store(negar("/i/confirmar"))
+		}
+		for _, k := range ks {
+			if err := nos[0].c.gravar(ctx, &Meta{B: "bal", K: k}, strings.NewReader("falhou"), 6, nil); err == nil {
+				t.Fatal("gravou sem a maioria")
+			}
+		}
+		for _, n := range nos[1:] {
+			n.filtro.Store(nil)
+		}
+		nos = g.ligar(2, 1, 2)
+		travarBalde(t, nos, RegraTrava{})
+		assentar(t, nos)
+		for _, k := range ks {
+			nos[0].travar(t, k, vidNulo, reterAte(modoConf, daqui(48*time.Hour), false))
+			if porCima {
+				nos[0].por(t, k, "novo")
+			}
+		}
+		nos = g.ligar(2, 0, 1, 2)
+		dele := func(k string) bool { return slices.Contains(nos[0].c.donos("bal", k), nos[0].c.eu) }
+		if ks = slices.DeleteFunc(ks, dele); len(ks) == 0 {
+			t.Fatal("o servidor 0 é dono de todos")
+		}
+		for _, k := range ks {
+			espera(t, nos[1].exclui(k, vidNulo, true), "AccessDenied")
+		}
+		assentar(t, nos)
+		for _, k := range ks {
+			for _, n := range nos {
+				espera(t, n.le(k, vidNulo), "travada")
+				espera(t, n.exclui(k, vidNulo, true), "AccessDenied")
+			}
+		}
+	}
+}
