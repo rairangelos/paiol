@@ -26,6 +26,20 @@ type noTeste struct {
 	fora atomic.Bool
 	// filtro, se houver, atende o pedido interno no lugar do servidor quando devolve true.
 	filtro atomic.Pointer[func(w http.ResponseWriter, r *http.Request) bool]
+	// envio, se houver, fica no caminho dos pedidos que este servidor faz aos outros.
+	envio atomic.Pointer[func(r *http.Request, seguir http.RoundTripper) (*http.Response, error)]
+}
+
+type transporte struct {
+	n *noTeste
+	http.RoundTripper
+}
+
+func (x transporte) RoundTrip(r *http.Request) (*http.Response, error) {
+	if f := x.n.envio.Load(); f != nil {
+		return (*f)(r, x.RoundTripper)
+	}
+	return x.RoundTripper.RoundTrip(r)
 }
 
 // subirTeste cria n servidores de verdade, em pastas temporárias, com o balde "bal".
@@ -59,6 +73,7 @@ func subirTeste(t *testing.T, n, copias int) []*noTeste {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { s.c.arm.db.Close() })
+		s.c.http.Transport = transporte{nos[i], s.c.http.Transport}
 		s.c.distribuido.Store(true) // começaram todos juntos, vazios
 		nos[i].Servidor = s
 	}

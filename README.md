@@ -227,6 +227,8 @@ Bom saber:
 - Uma chave de `escrita` pode travar arquivos, aumentar prazos e ligar ou desligar a guarda legal. Com chave roubada, isso serve para encher o disco com arquivos que não saem: cuide dela.
 - Um balde com versões travadas não pode ser removido.
 - Se apagar antes da hora responder erro 503, repita o comando: o arquivo pode continuar legível, mas já sem a proteção da trava.
+- Um envio que chega bem na hora em que o balde é removido recebe erro 404, mas o arquivo pode ter ficado guardado: ele reaparece se você criar outro balde com o mesmo nome. Se ficou com `COMPLIANCE`, o balde novo só pode ser removido quando o prazo vencer.
+- Em cluster, travar, destravar e apagar versões de vez exige todos os servidores no ar enquanto os arquivos mudam de lugar, depois de acrescentar ou retirar servidores. Se faltar algum, a resposta é erro 503, e nada é apagado.
 - **O prazo segue o relógio do servidor.** Mantenha o NTP ligado: com um servidor só, quem adianta o relógio vence a trava. Em cluster, vale o relógio mais atrasado entre os servidores no ar.
 - Ao enviar um arquivo já com trava, o cliente precisa mandar `Content-MD5` ou `x-amz-checksum-*`. A AWS CLI e o boto3 atuais já fazem isso.
 - Em cluster, ligar exige todos os servidores no ar e atualizados, e leva alguns segundos. Travar um arquivo de antes do versionamento (versão `null`) exige no ar todos os servidores que o guardam.

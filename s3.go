@@ -427,7 +427,9 @@ func (s *Servidor) balde(ctx context.Context, nome string) (*Balde, error) {
 	// ele, ninguém mais use a configuração antiga.
 	ini := time.Now()
 	b, err := s.lerBalde(ctx, nome)
-	if err == nil {
+	// Balde que está saindo não é lembrado: se ele for recriado, ninguém usa a
+	// trava nem o versionamento do que saiu.
+	if err == nil && b.Saindo == "" {
 		s.baldes.porDesde(nome, b, ini)
 	}
 	return b, err

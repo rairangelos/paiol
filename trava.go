@@ -351,7 +351,9 @@ func (c *Cluster) autorizarExclusao(ctx context.Context, m *Meta, fura bool) (us
 		return false, nil // marcador não se trava
 	}
 	chave := chaveVersao(m.B, m.K, m.versaoS3())
-	if len(m.Dados) == 0 {
+	// Enquanto os registros mudam de dono, nem este servidor nem uma maioria sabe
+	// dizer que não há trava: só mudarRegistro, que lê o que todos têm.
+	if len(m.Dados) == 0 && (c.unico() || c.distribuido.Load()) {
 		if reg, err := c.arm.meta(bTravas, chave); err != nil {
 			return false, err
 		} else if !reg.vivo() {
