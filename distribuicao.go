@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -18,6 +19,26 @@ import (
 // completa de reparo, começada com todos no ar e com a mesma lista: daí em
 // diante, tudo o que alguém tinha chegou aos donos. A certeza fica no disco, e
 // vale para esta pasta de dados e esta lista de servidores.
+//
+// Enquanto c.distribuido é falso:
+//
+//  1. Qualquer servidor, dono ou não, pode ter o único exemplar de um registro,
+//     de um conteúdo ou de uma exclusão. Só descarta o seu quem não é dono, com
+//     todos no ar e na mesma lista, depois de cada dono ter um igual ou mais novo.
+//  2. "Não existe" só é certo se todos responderam, ou se alguém tem a exclusão.
+//     Fora disso é errMudanca. Achar basta, se faltarem menos servidores do que
+//     uma gravação confirmada alcança. Gravar sem condição não depende disso.
+//     Um servidor retirado conta entre os que faltam, e daqui não se sabe dele:
+//     retirá-lo com o reparo por fazer, e perder outro, pode mostrar algo velho.
+//  3. Pode haver em qualquer um a cópia velha de algo já apagado: nenhuma marca
+//     de exclusão é descartada, por mais antiga que seja.
+//  4. O objeto de antes do versionamento (sem Vid) pode estar só em quem não foi
+//     visto por quem gravou por cima. Um vigente mais novo não quer dizer que
+//     ele foi entregue: onde os dois se encontram, ele vira a versão "null"
+//     (veja viraNula). Isso vale sempre, para não depender de quem já terminou.
+//
+// A exceção é o conteúdo sem nenhuma cópia boa: não há o que entregar. O registro
+// fica só com quem o tem, o reparo tenta de novo a cada volta, e o estado o conta.
 
 // errMudanca é a falta de um servidor que só faz diferença até isso acabar.
 var errMudanca = fmt.Errorf("a mudança de servidores ainda não terminou: %w", errQuorum)
@@ -128,6 +149,49 @@ func (c *Cluster) esperarDistribuicao(ctx context.Context, cada time.Duration) {
 			c.conferirDistribuicao(ctx)
 		}
 	}
+}
+
+// nula devolve o registro da versão "null" de um objeto, que pode ser uma
+// exclusão. Durante a mudança, ela pode ainda ser o vigente de algum servidor
+// que não recebeu o que foi gravado depois.
+func (c *Cluster) nula(ctx context.Context, b, k string) (*Meta, error) {
+	if c.unico() || c.distribuido.Load() {
+		return c.registro(ctx, bVersoes, chaveVersao(b, k, vidNulo))
+	}
+	falhou := false
+	ch := make(chan resMeta, len(c.nos))
+	for _, n := range c.nos {
+		go func() {
+			m, err := c.noMeta(ctx, n, b, k)
+			ch <- resMeta{m, err}
+		}()
+	}
+	var vig *Meta
+	var antigos []*Meta
+	for range c.nos {
+		x := <-ch
+		if x.err != nil {
+			falhou = true
+		}
+		vig = maisNovo(vig, x.m)
+		if x.m.vivo() && x.m.Vid == "" {
+			antigos = append(antigos, x.m)
+		}
+	}
+	// Nesta ordem: se ele virar versão no meio, uma das duas leituras o vê.
+	r, err := c.registro(ctx, bVersoes, chaveVersao(b, k, vidNulo))
+	if err != nil && (r != nil || !errors.Is(err, errMudanca)) {
+		return nil, err
+	}
+	for _, m := range antigos {
+		if m == vig || m.viraNula(vig) {
+			r = maisNovo(r, m.comoVersao())
+		}
+	}
+	if r == nil && (falhou || err != nil) {
+		return nil, errMudanca
+	}
+	return r, nil
 }
 
 // mesmaLista diz se todos os servidores estão no ar com a mesma lista. Vale

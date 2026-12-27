@@ -70,6 +70,17 @@ func (m *Meta) seq() int64 {
 	return nanosDe(m.V)
 }
 
+// viraNula diz se m, de antes do versionamento, deve ficar como a versão "null"
+// quando novo toma o lugar dele. Um novo sem Vid é outra gravação sem versões, e
+// apaga m de verdade; menos a exclusão que vem de uma versão apagada ("~~").
+func (m *Meta) viraNula(novo *Meta) bool {
+	return m.vivo() && m.Vid == "" && m.B != bVersoes && novo != nil && novo.V > m.V &&
+		(novo.Vid != "" && novo.Vid != vidNulo || novo.deTroca())
+}
+
+// deTroca diz se m é a exclusão que ficou no lugar da última versão.
+func (m *Meta) deTroca() bool { return m.Del && m.Vid == "" && strings.Contains(m.V, "~~") }
+
 // numerar dá a m a identidade de versão, a partir da V já escolhida.
 func (m *Meta) numerar(estado string) {
 	m.Seq, m.Vid = nanosDe(m.V), vidNulo
@@ -172,9 +183,18 @@ func (c *Cluster) lerVersao(ctx context.Context, b, k, vid string) (*Meta, error
 			return m, nil
 		}
 	}
-	m, err := c.ler(ctx, bVersoes, chaveVersao(b, k, vid))
+	var m *Meta
+	var err error
+	if vid == vidNulo {
+		m, err = c.nula(ctx, b, k)
+	} else {
+		m, err = c.registro(ctx, bVersoes, chaveVersao(b, k, vid))
+	}
 	if err != nil {
 		return nil, err
+	}
+	if !m.vivo() {
+		return nil, errNaoExiste
 	}
 	return m.comoObjeto(), nil
 }
@@ -191,7 +211,7 @@ func (c *Cluster) reservar(ctx context.Context, m *Meta) error {
 		m.Vid = vidNulo
 	case versAtivo:
 		ant, err := c.registro(ctx, m.B, m.K)
-		if err != nil {
+		if err != nil && !errors.Is(err, errMudanca) {
 			return err
 		}
 		m.V = proximaVersao(ant)
@@ -273,8 +293,8 @@ func (c *Cluster) excluirVersao(ctx context.Context, b, k, vid string, cond func
 	}
 	m, err := c.lerVersao(ctx, b, k, vid)
 	if errors.Is(err, errNaoExiste) {
-		if m = c.versaoDaMinoria(ctx, b, k, vid); m == nil {
-			return nil, nil
+		if m, err = c.versaoDaMinoria(ctx, b, k, vid); m == nil {
+			return nil, err
 		}
 	} else if err != nil {
 		return nil, err
@@ -327,23 +347,24 @@ func (c *Cluster) excluirVersao(ctx context.Context, b, k, vid string, cond func
 
 // versaoDaMinoria procura em todos os servidores no ar uma versão que a maioria
 // não conhece: a de uma gravação que não chegou a ser confirmada. Sem apagá-la
-// também, o reparo a espalharia depois de o cliente ouvir que ela não existe.
-func (c *Cluster) versaoDaMinoria(ctx context.Context, b, k, vid string) *Meta {
+// também, o reparo a espalharia depois de o cliente ouvir que ela não existe. Se
+// ela já foi apagada, garante que a maioria saiba disso.
+func (c *Cluster) versaoDaMinoria(ctx context.Context, b, k, vid string) (*Meta, error) {
 	if c.unico() {
-		return nil
+		return nil, nil
 	}
 	if m := c.emTodos(ctx, bVersoes, chaveVersao(b, k, vid)); m != nil {
 		if m.Del {
-			return nil
+			return nil, c.espalhar(ctx, m, c.donos(b, k))
 		}
-		return m.comoObjeto()
+		return m.comoObjeto(), nil
 	}
 	if vid == vidNulo { // objeto de antes do versionamento
 		if m := c.emTodos(ctx, b, k); m.vivo() && m.Vid == "" {
-			return m
+			return m, nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // novoVigente monta o registro do objeto a partir de uma versão, ou uma
@@ -446,6 +467,7 @@ type conferente struct {
 	b, k   string
 	topo   *Meta
 	falhou bool
+	perdeu func(*Meta) // recebe o que não tem cópia boa
 }
 
 func (f *conferente) ver(ms []*Meta) error {
@@ -479,7 +501,9 @@ func (f *conferente) fechar() error {
 	if topo == nil && (!vig.vivo() || vig.Vid == "") || topo != nil && vig.vivo() && vig.seq() >= topo.seq() {
 		return nil
 	}
-	if err := f.c.acertarVigente(f.ctx, b, k, ""); err != nil {
+	if err := f.c.acertarVigente(f.ctx, b, k, ""); errors.Is(err, errPerdido) && topo != nil {
+		f.perdeu(topo)
+	} else if err != nil {
 		f.falhou = true
 		slog.Warn("vigente não acertado", "balde", b, "objeto", k, "erro", err)
 	}
@@ -505,7 +529,7 @@ func (c *Cluster) versaoMaisNova(ctx context.Context, b, k, fora string, ate int
 		return r, err
 	}
 	// A "null" não segue a ordem dos nomes: compara à parte.
-	n, err := c.registro(ctx, bVersoes, grupo+vidNulo)
+	n, err := c.nula(ctx, b, k)
 	if err != nil {
 		return nil, err
 	}
@@ -631,6 +655,13 @@ func (c *Cluster) listarVersoes(ctx context.Context, balde, prefixo, delim, deCh
 			nula = mc
 		} else if nula, err = vers.nulaDe(grupo); err != nil {
 			return err
+		} else if nula == nil && !c.unico() && !c.distribuido.Load() {
+			if nula, err = c.nula(ctx, balde, k); err != nil {
+				return err
+			}
+			if !nula.vivo() {
+				nula = nil
+			}
 		}
 		meio := retoma && k == deChave
 		if meio && nula != nil && (deVid == vidNulo || nula.seq() >= seqDoVid(deVid)) {

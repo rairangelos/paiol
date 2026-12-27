@@ -234,6 +234,18 @@ func (a *Armazem) aplicar(tx *bolt.Tx, m *Meta) (mexidos []*Meta, recusado bool,
 		return nil, false, err
 	}
 	mexidos = append(mexidos, x)
+	// Quem gravou por cima pode não ter visto o objeto de antes do versionamento
+	// que está aqui, ou que chega agora, atrasado.
+	antigo := x
+	if m.viraNula(x) {
+		antigo = m
+	}
+	if m.viraNula(x) || x.viraNula(m) {
+		if x, _, err = a.trocarRegistro(tx, antigo.comoVersao()); err != nil {
+			return nil, false, err
+		}
+		mexidos = append(mexidos, x)
+	}
 	if m.B != bVersoes && m.Vid != "" {
 		// Mesmo com o vigente já mais novo, a versão entra: de duas gravações
 		// simultâneas, nenhuma se perde.

@@ -104,7 +104,9 @@ func (n *noTeste) le(k, vid string) string {
 		return paraErro(err).Cod
 	}
 	l, err := n.c.abrir(ctx, m, 0, m.Tam)
-	if err != nil {
+	if errors.Is(err, errQuorum) {
+		return paraErro(err).Cod
+	} else if err != nil {
 		return "ERRO " + err.Error()
 	}
 	defer l.Close()

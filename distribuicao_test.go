@@ -2,16 +2,22 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	bolt "go.etcd.io/bbolt"
 )
 
 // grupo são servidores que podem ser religados com outra lista, sem perder a
@@ -19,14 +25,17 @@ import (
 type grupo struct {
 	t      *testing.T
 	nos    []*noTeste
+	ends   map[string]string
 	ligado []*atomic.Pointer[Cluster] // quem atende: um pedido atrasado pode chegar com o servidor já desligado
 	urls   []string
 	pastas []string
+	copias int
+	lista  []string // a que está em uso
 }
 
 func novoGrupo(t *testing.T, n int) *grupo {
-	g := &grupo{t: t}
-	for range n {
+	g := &grupo{t: t, ends: map[string]string{}}
+	for i := range n {
 		x, lig := &noTeste{}, &atomic.Pointer[Cluster]{}
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			c := lig.Load()
@@ -41,7 +50,10 @@ func novoGrupo(t *testing.T, n int) *grupo {
 		}))
 		t.Cleanup(srv.Close)
 		g.nos, g.ligado = append(g.nos, x), append(g.ligado, lig)
-		g.urls, g.pastas = append(g.urls, srv.URL), append(g.pastas, t.TempDir())
+		// Nome fixo, e não a porta: os donos de cada registro são sempre os mesmos.
+		nome := fmt.Sprintf("s%d.teste", i)
+		g.ends[nome+":80"] = srv.Listener.Addr().String()
+		g.urls, g.pastas = append(g.urls, "http://"+nome), append(g.pastas, t.TempDir())
 	}
 	t.Cleanup(func() { g.ligar(1) })
 	return g
@@ -62,19 +74,35 @@ func (g *grupo) ligar(copias int, quais ...int) []*noTeste {
 	if len(quais) == 1 {
 		urls = []string{"local"}
 	}
+	g.copias, g.lista = copias, urls
 	var r []*noTeste
 	for j, i := range quais {
-		s, err := montar(&Config{Dados: g.pastas[i], Mestra: make([]byte, 32), Servidores: urls, Eu: urls[j], Copias: copias, MaxPedidos: 100})
-		if err != nil {
-			g.t.Fatal(err)
-		}
-		g.usar(i, s)
+		g.montar(i, urls[j])
 		r = append(r, g.nos[i])
 	}
 	return r
 }
 
+func (g *grupo) montar(i int, eu string) {
+	g.t.Helper()
+	s, err := montar(&Config{Dados: g.pastas[i], Mestra: make([]byte, 32), Servidores: g.lista, Eu: eu, Copias: g.copias, MaxPedidos: 100})
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	g.usar(i, s)
+}
+
+// religar reinicia um servidor. Quem usa g.nos[i] ao mesmo tempo deve esperar.
+func (g *grupo) religar(i int) {
+	g.t.Helper()
+	g.ligado[i].Swap(nil).arm.db.Close()
+	g.montar(i, g.urls[i])
+}
+
 func (g *grupo) usar(i int, s *Servidor) {
+	s.c.http.Transport.(*http.Transport).DialContext = func(ctx context.Context, rede, end string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, rede, g.ends[end])
+	}
 	g.nos[i].Servidor = s
 	g.ligado[i].Store(s.c)
 }
@@ -476,6 +504,517 @@ func TestListasDiferentes(t *testing.T) {
 	for i := range 20 {
 		if m, err := nos[1].c.arm.meta("bal", fmt.Sprint("k", i)); err != nil || m == nil {
 			t.Fatal("descartou o que o servidor da lista antiga ainda conta", m, err)
+		}
+	}
+}
+
+// crescer deixa "k", de antes do versionamento, só no original, e o balde já
+// conhecido pelos outros: o reparo leva os baldes primeiro.
+func crescer(t *testing.T, antes func(um []*noTeste)) (*grupo, []*noTeste) {
+	t.Helper()
+	g := novoGrupo(t, 3)
+	um := g.ligar(1, 0)
+	if err := um[0].criarBaldeNome(context.Background(), "bal"); err != nil {
+		t.Fatal(err)
+	}
+	um[0].por(t, "k", "antigo")
+	if antes != nil {
+		antes(um)
+	}
+	versionar(t, um, versAtivo)
+	nos := g.ligar(3, 0, 1, 2)
+	m, err := nos[0].c.arm.meta(bBaldes, "bal")
+	for _, n := range nos[1:] {
+		if err = errors.Join(err, n.c.arm.confirmar(m)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return g, nos
+}
+
+func (n *noTeste) versoesDe(t *testing.T, k string) string {
+	t.Helper()
+	l, _, _ := n.lista(t, k, "", "", "", 100)
+	return fmt.Sprint(len(l))
+}
+
+// O objeto de antes do versionamento, que só o original tem, vira a versão
+// "null" mesmo se quem o trocou não o viu.
+func TestAntigoTrocadoSemSerVisto(t *testing.T) {
+	ctx := context.Background()
+	for _, op := range []string{"grava", "apaga", "grava e apaga a versão"} {
+		// Quem leva a novidade ao outro primeiro: o original ou os novos.
+		for _, ordem := range [][]int{{0, 1, 2}, {1, 2, 0}} {
+			t.Run(fmt.Sprint(op, ordem), func(t *testing.T) {
+				_, nos := crescer(t, nil)
+				nos[0].fora.Store(true)
+				vid := ""
+				if op == "apaga" {
+					vid = nos[1].apagar(t, "k", "").Vid
+				} else {
+					vid = nos[1].por(t, "k", "novo")
+				}
+				if _, err := nos[1].apagarObjeto(ctx, "bal", "k", vidNulo); paraErro(err) != eMudanca {
+					t.Error("disse que não há a versão null:", err)
+				}
+				if op == "grava e apaga a versão" {
+					if _, err := nos[1].apagarObjeto(ctx, "bal", "k", vid); paraErro(err) != eMudanca {
+						t.Error("apagou sem saber qual é a anterior:", err)
+					}
+				}
+				nos[0].fora.Store(false)
+				espera(t, nos[1].le("k", vidNulo), "antigo") // antes de qualquer reparo
+				espera(t, nos[1].versoesDe(t, "k"), "2")
+				if op == "grava e apaga a versão" {
+					nos[1].apagar(t, "k", vid)
+					espera(t, nos[2].le("k", ""), "antigo")
+				}
+				for _, i := range ordem {
+					nos[i].c.reparar(ctx)
+				}
+				assentar(t, nos)
+				for _, n := range nos {
+					espera(t, n.le("k", vidNulo), "antigo")
+				}
+				if op == "grava e apaga a versão" {
+					espera(t, nos[1].le("k", ""), "antigo")
+				}
+				integro(t, nos)
+			})
+		}
+	}
+}
+
+// Do que se estragou não há o que pôr a salvo: dá para gravar por cima, e o
+// registro continua com quem o tem até alguém apagá-lo.
+func TestGravarPorCimaDoQueSeEstragou(t *testing.T) {
+	_, nos := crescer(t, func(um []*noTeste) {
+		for _, id := range arquivos(um[0].c.arm) {
+			p, err := um[0].c.arm.caminho(id)
+			if err = errors.Join(err, os.Remove(p)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	nos[1].por(t, "k", "novo")
+	assentar(t, nos)
+	espera(t, nos[2].le("k", ""), "novo")
+	if m, _ := nos[0].c.arm.meta(bVersoes, chaveVersao("bal", "k", vidNulo)); !m.vivo() || nos[0].c.perdidos.Load() != 1 {
+		t.Error("o registro foi esquecido", m)
+	}
+	nos[0].apagar(t, "k", vidNulo)
+	assentar(t, nos)
+	if q := nos[0].c.perdidos.Load(); q != 0 {
+		t.Error(q)
+	}
+}
+
+// O mesmo de TestAntigoTrocadoSemSerVisto, quando o original deixa de ser dono: o que foi gravado depois nunca
+// chega a ele, e só o reparo dele, ou uma leitura de todos, conta o que ele tem.
+func TestAntigoForaDosDonos(t *testing.T) {
+	ctx := context.Background()
+	for _, apaga := range []bool{false, true} {
+		g := novoGrupo(t, 3)
+		um := g.ligar(1, 0)
+		if err := um[0].criarBaldeNome(ctx, "bal"); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 20 {
+			um[0].por(t, fmt.Sprint("k", i), "antigo")
+		}
+		versionar(t, um, versAtivo)
+		nos := g.ligar(2, 0, 1, 2)
+		k := ""
+		for i := range 20 {
+			if x := fmt.Sprint("k", i); !slices.Contains(nos[0].c.donos("bal", x), nos[0].c.eu) {
+				k = x
+			}
+		}
+		m, err := nos[0].c.arm.meta(bBaldes, "bal")
+		for _, n := range nos[1:] {
+			if err = errors.Join(err, n.c.arm.confirmar(m)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		nos[0].fora.Store(true)
+		vid := nos[1].por(t, k, "novo")
+		nos[0].fora.Store(false)
+		if apaga {
+			nos[1].apagar(t, k, vid)
+			espera(t, nos[2].le(k, ""), "antigo")
+		}
+		nos[0].c.reparar(ctx)
+		assentar(t, nos)
+		if m, _ := nos[0].c.arm.meta("bal", k); m != nil {
+			t.Error("quem não é dono ainda o guarda")
+		}
+		for _, n := range nos {
+			espera(t, n.le(k, vidNulo), "antigo")
+		}
+		integro(t, nos)
+	}
+}
+
+// A exclusão do vigente chega a um servidor que ainda tem o antigo: nos dois
+// sentidos, ele fica como "null" e volta a ser o vigente.
+func TestVigenteApagadoNaoLevaOAntigo(t *testing.T) {
+	for _, chegaDepois := range []bool{false, true} {
+		nos := subirTeste(t, 3, 3)
+		a := nos[0].c.arm
+		nos[0].por(t, "k", "antigo")
+		velho, _ := a.meta("bal", "k")
+		versionar(t, nos, versAtivo)
+		x := novoVigente("bal", "k", nil, versaoTroca(proximaVersao(velho)))
+		if chegaDepois {
+			if err := errors.Join(a.descartar("bal", "k", velho.V), a.db.Update(func(tx *bolt.Tx) error { _, _, err := a.trocarRegistro(tx, x); return err })); err != nil {
+				t.Fatal(err)
+			}
+			if err := nos[1].c.entregar(context.Background(), nos[1].c.nos[0], velho); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := a.confirmar(x); err != nil {
+			t.Fatal(err)
+		}
+		if n, _ := a.meta(bVersoes, chaveVersao("bal", "k", vidNulo)); !n.vivo() || n.Blob != velho.Blob {
+			t.Fatal("perdeu o antigo", chegaDepois, n)
+		}
+		repararTodos(t, nos)
+		espera(t, nos[2].le("k", ""), "antigo")
+		integro(t, nos)
+	}
+}
+
+// Um servidor perdeu uma exclusão de antes do versionamento: a cópia velha dele
+// não volta como versão "null" quando a chave é usada de novo.
+func TestApagadoAntesNaoViraNull(t *testing.T) {
+	nos := subirTeste(t, 3, 3)
+	nos[0].por(t, "k", "apagado")
+	nos[2].fora.Store(true)
+	nos[0].apagar(t, "k", "")
+	nos[2].fora.Store(false)
+	versionar(t, nos, versAtivo)
+	nos[0].por(t, "k", "novo")
+	repararTodos(t, nos)
+	for _, n := range nos {
+		espera(t, n.le("k", vidNulo), "NoSuchVersion")
+		espera(t, n.versoesDe(t, "k"), "1")
+	}
+	integro(t, nos)
+}
+
+// Um só respondeu que não tem, e o outro não respondeu: não dá para dizer que
+// não existe. Gravar não depende disso.
+func TestInexistenteSoComTodos(t *testing.T) {
+	ctx := context.Background()
+	_, nos := crescer(t, func(um []*noTeste) { um[0].por(t, "outro", "x") })
+	n := nos[1]
+	nos[0].fora.Store(true)
+	espera(t, n.le("k", ""), "ServiceUnavailable")
+	espera(t, n.le("k", vidNulo), "ServiceUnavailable")
+	if _, err := n.apagarObjeto(ctx, "bal", "k", vidNulo); paraErro(err) != eMudanca {
+		t.Error(err)
+	}
+	existe := errors.New("existe")
+	se := func(m *Meta) error {
+		if m != nil {
+			return existe
+		}
+		return nil
+	}
+	if err := n.c.gravar(ctx, &Meta{B: "bal", K: "k"}, strings.NewReader("y"), 1, se); paraErro(err) != eMudanca {
+		t.Error("gravou por cima sem poder conferir a condição:", err)
+	}
+	r := &Meta{B: "bal", K: "outro"}
+	if err := n.c.reservar(ctx, r); err != nil || r.Vid == "" {
+		t.Error("cópia e envio em partes também gravam:", err)
+	}
+	n.por(t, "outro", "novo")
+	n.por(t, "chave nova", "um")
+	espera(t, nos[2].le("chave nova", ""), "um")
+	n.apagar(t, "chave nova", "")
+	espera(t, nos[2].le("chave nova", ""), "NoSuchKey") // o marcador foi visto: é certo
+	if err := n.c.gravar(ctx, &Meta{B: "bal", K: "chave nova"}, strings.NewReader("y"), 1, se); err != nil {
+		t.Error(err)
+	}
+	nos[0].fora.Store(false)
+	if err := n.c.gravar(ctx, &Meta{B: "bal", K: "k"}, strings.NewReader("y"), 1, se); !errors.Is(err, existe) {
+		t.Error(err)
+	}
+	espera(t, n.le("nada", ""), "NoSuchKey")
+	espera(t, n.le("nada", vidNulo), "NoSuchVersion")
+	assentar(t, nos)
+	nos[0].fora.Store(true)
+	espera(t, n.le("nada", ""), "NoSuchKey")
+	espera(t, n.le("k", ""), "antigo")
+	espera(t, n.le("outro", vidNulo), "x")
+}
+
+// O original tem a "null" ora como vigente, ora como versão. Ele troca em uma das
+// leituras e falha em outra: nem assim ela é dada por inexistente.
+func TestNullConvertidaNoMeioDaLeitura(t *testing.T) {
+	for troca := range int32(4) {
+		for falha := range int32(5) {
+			_, nos := crescer(t, nil)
+			nos[0].fora.Store(true)
+			nos[1].por(t, "k", "novo")
+			nos[0].fora.Store(false)
+			novo, _ := nos[1].c.arm.meta("bal", "k")
+			var vez atomic.Int32
+			f := func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != "/i/meta" {
+					return false
+				}
+				v := vez.Add(1)
+				if v == troca+1 {
+					if err := nos[1].c.entregar(context.Background(), nos[1].c.nos[0], novo); err != nil {
+						t.Error(err)
+					}
+				}
+				if v == falha {
+					http.Error(w, "lento", 500)
+				}
+				return v == falha
+			}
+			nos[0].filtro.Store(&f)
+			for range 2 {
+				if s := nos[1].le("k", vidNulo); s != "antigo" && s != "ServiceUnavailable" {
+					t.Error(troca, falha, s)
+				}
+			}
+		}
+	}
+}
+
+// Quem tem o registro responde, e quem tem o conteúdo, não.
+func TestConteudoSoEmQuemNaoResponde(t *testing.T) {
+	_, nos := crescer(t, nil)
+	nos[0].filtro.Store(negar("/i/blob/" + arquivos(nos[0].c.arm)[0]))
+	espera(t, nos[1].le("k", ""), "ServiceUnavailable")
+	nos[0].filtro.Store(nil)
+	espera(t, nos[1].le("k", ""), "antigo")
+}
+
+// Sem versionamento, apagar o que não dá para ver deixa a marca, que vence
+// quando o servidor volta.
+func TestApagarSemVer(t *testing.T) {
+	ctx := context.Background()
+	g := novoGrupo(t, 3)
+	um := g.ligar(1, 0)
+	if err := um[0].criarBaldeNome(ctx, "bal"); err != nil {
+		t.Fatal(err)
+	}
+	um[0].por(t, "k", "x")
+	nos := g.ligar(3, 0, 1, 2)
+	m, _ := nos[0].c.arm.meta(bBaldes, "bal")
+	for _, n := range nos[1:] {
+		if err := n.c.arm.confirmar(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nos[0].fora.Store(true)
+	nos[1].apagar(t, "k", "")
+	nos[0].fora.Store(false)
+	espera(t, nos[2].le("k", ""), "NoSuchKey")
+	assentar(t, nos)
+	for _, n := range nos {
+		espera(t, n.le("k", ""), "NoSuchKey")
+	}
+}
+
+// Uma exclusão que falhou deixou a marca em um servidor só. Repetida, ela só dá
+// certo com a marca na maioria: aquele servidor pode nunca mais voltar.
+func TestRepetirExclusaoQueFalhou(t *testing.T) {
+	nos := subirTeste(t, 3, 3)
+	nos[0].por(t, "solto", "x")
+	m, _ := nos[0].c.arm.meta("bal", "solto")
+	marca := &Meta{B: "bal", K: "solto", V: proximaVersao(m), Del: true, Mod: time.Now().UnixMilli()}
+	versionar(t, nos, versAtivo)
+	vid := nos[0].por(t, "k", "um")
+	nos[0].por(t, "k", "dois")
+	v, _ := nos[0].c.arm.meta(bVersoes, chaveVersao("bal", "k", vid))
+	morta := &Meta{B: bVersoes, K: v.K, V: versaoTroca(v.V), Vid: vid, Seq: v.seq(), Del: true, Mod: time.Now().UnixMilli()}
+	for _, x := range []*Meta{marca, morta} {
+		if err := nos[2].c.arm.confirmar(x); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// O servidor da marca atende: ele sempre a vê.
+	if err := nos[2].c.apagar(context.Background(), "bal", "solto"); err != nil {
+		t.Fatal(err)
+	}
+	nos[2].apagar(t, "k", vid)
+	nos[2].fora.Store(true)
+	espera(t, nos[0].le("solto", ""), "NoSuchKey")
+	espera(t, nos[0].le("k", vid), "NoSuchVersion")
+}
+
+// envelhecer faz as exclusões deste servidor parecerem de dias atrás.
+func (n *noTeste) envelhecer(t *testing.T, dias int) {
+	t.Helper()
+	var ms []*Meta
+	err := n.c.arm.percorrer(500, func(x []*Meta) error { ms = append(ms, x...); return nil })
+	err = errors.Join(err, n.c.arm.db.Update(func(tx *bolt.Tx) error {
+		for _, m := range ms {
+			if m.Del {
+				m.Mod -= int64(dias) * 24 * time.Hour.Milliseconds()
+				v, err := json.Marshal(m)
+				if err = errors.Join(err, tx.Bucket(bktMeta).Put(chaveIdx(m.B, m.K), v)); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (n *noTeste) exclusoes(t *testing.T) (q int) {
+	t.Helper()
+	if err := n.c.arm.percorrer(500, func(ms []*Meta) error {
+		for _, m := range ms {
+			if m.Del {
+				q++
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return
+}
+
+// Um servidor morre ao crescer de 3 para 5, e os donos antigos guardam a cópia
+// do que foi apagado: a marca da exclusão espera por elas, mesmo vencida.
+func TestExclusaoEsperaADistribuicao(t *testing.T) {
+	ctx := context.Background()
+	g := novoGrupo(t, 5)
+	nos := g.ligar(3, 0, 1, 2)
+	if err := nos[0].criarBaldeNome(ctx, "bal"); err != nil {
+		t.Fatal(err)
+	}
+	const N = 40
+	for i := range N {
+		nos[0].por(t, fmt.Sprint("k", i), "x")
+	}
+	assentar(t, nos)
+	nos = g.ligar(3, 0, 1, 2, 3, 4)
+	nos[4].fora.Store(true)
+	voltas := func() {
+		for range 3 {
+			for _, n := range nos[:4] {
+				n.c.reparar(ctx)
+			}
+		}
+	}
+	voltas()
+	for i := range N {
+		nos[0].apagar(t, fmt.Sprint("k", i), "")
+	}
+	voltas()
+	for _, n := range nos[:4] {
+		n.envelhecer(t, 11)
+	}
+	voltas()
+	// O morto não pode voltar com os dados antigos: entra vazio no lugar.
+	g.pastas[4] = t.TempDir()
+	g.religar(4)
+	nos[4].fora.Store(false)
+	assentar(t, nos)
+	for i := range N {
+		espera(t, nos[1].le(fmt.Sprint("k", i), ""), "NoSuchKey")
+	}
+	for range 2 {
+		for _, n := range nos {
+			n.envelhecer(t, 11)
+		}
+		repararTodos(t, nos)
+	}
+	for i, n := range nos {
+		if q := n.exclusoes(t); q != 0 {
+			t.Errorf("servidor %d ainda guarda %d exclusões vencidas", i, q)
+		}
+	}
+}
+
+// O que já não tem conserto não impede a mudança de terminar, mas aparece. Uma
+// falha passageira continua impedindo.
+func TestSemCopiaBoaNaoSeguraAMudanca(t *testing.T) {
+	ctx := context.Background()
+	g := novoGrupo(t, 3)
+	um := g.ligar(1, 0)
+	if err := um[0].criarBaldeNome(ctx, "bal"); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"bom", "ruim", "sumiu", "passageiro"} {
+		um[0].por(t, k, "texto de "+k)
+	}
+	arq := func(k string) string {
+		m, err := um[0].c.registro(ctx, "bal", k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := um[0].c.arm.caminho(m.Blob)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	ruim, passageiro := arq("ruim"), arq("passageiro")
+	bom, err := os.ReadFile(ruim)
+	b := append([]byte{}, bom...)
+	b[3] ^= 1
+	if err = errors.Join(err, os.WriteFile(ruim, b, 0o600), os.Remove(arq("sumiu"))); err != nil {
+		t.Fatal(err)
+	}
+	nos := g.ligar(3, 0, 1, 2)
+	id := "/i/blob/" + passageiro[strings.LastIndexByte(passageiro, '/')+1:]
+	nos[1].filtro.Store(negar(id))
+	voltas := func() {
+		for range 3 {
+			for _, n := range nos {
+				n.c.reparar(ctx)
+				n.c.conferirDistribuicao(ctx)
+			}
+		}
+	}
+	voltas()
+	if nos[0].c.distribuido.Load() {
+		t.Fatal("terminou com uma cópia por entregar")
+	}
+	nos[1].filtro.Store(nil)
+	voltas()
+	for i, n := range nos {
+		if !n.c.distribuido.Load() {
+			t.Fatal("não termina por causa do que não tem conserto", i)
+		}
+	}
+	if q := nos[0].c.estadoLocal().Perdidos; q != 2 {
+		t.Error("sem cópia boa:", q)
+	}
+	espera(t, nos[1].le("passageiro", ""), "texto de passageiro")
+	var l []string
+	if err := nos[1].c.listar(ctx, "bal", "", "", func(m *Meta) (string, bool) { l = append(l, m.K); return "", false }); err != nil || fmt.Sprint(l) != "[bom passageiro ruim sumiu]" {
+		t.Error("foi esquecido:", l, err)
+	}
+	// Alguém repõe o arquivo de um backup: o reparo termina o serviço.
+	if err := os.WriteFile(ruim, bom, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	voltas()
+	if q := nos[0].c.estadoLocal().Perdidos; q != 1 {
+		t.Error("sem cópia boa:", q)
+	}
+	espera(t, nos[1].le("ruim", ""), "texto de ruim")
+	nos[1].apagar(t, "sumiu", "")
+	voltas()
+	if q := nos[0].c.estadoLocal().Perdidos; q != 0 {
+		t.Error("o que foi apagado ainda conta:", q)
+	}
+	for _, n := range nos {
+		if m, err := n.c.arm.meta("bal", "sumiu"); err != nil || m.vivo() {
+			t.Error("não foi apagado:", m, err)
 		}
 	}
 }
