@@ -96,7 +96,16 @@ try:
     antes = frio(); time.sleep(3); certo(frio() == antes, "balde sempre no HD: baixar não faz voltar")
     s.delete_object(Bucket="outro", Key="novo"); cli("balde", "porao", "outro", "padrao")
     certo("Pronto" in cli("porao", "esvaziar") and not frio(), "esvaziar traz tudo de volta")
-    parar(); ligar(BASE); certo(all(ler(k) == v for k, v in d.items()), "disco retirado: tudo íntegro no SSD")
+    s.create_bucket(Bucket="cofre"); s.put_object(Bucket="cofre", Key="c", Body=b"0" * 300_000)
+    s.put_bucket_versioning(Bucket="cofre", VersioningConfiguration={"Status": "Enabled"})
+    parar(); ligar(COM); vs = ["null"] + [s.put_object(Bucket="cofre", Key="c", Body=b"%d" % i * 300_000)["VersionId"] for i in (1, 2, 3)]
+    cli("balde", "porao", "cofre", "sempre"); time.sleep(5.2)
+    certo("4 arquivos" in cli("porao", "agora") and len(frio()) == 4, "versões antigas também descem, sem contar em dobro")
+    s.delete_object(Bucket="cofre", Key="c", VersionId=vs.pop())
+    certo(len(frio()) == 3 and ler("c", "cofre") == b"2" * 300_000 and all(ler("c", "cofre", VersionId=v) == b"%d" % i * 300_000 for i, v in enumerate(vs)), "apagar a vigente libera o porão, e as outras versões são lidas dele")
+    certo("Pronto" in cli("porao", "esvaziar") and not frio(), "esvaziar traz as versões também")
+    parar(); ligar(BASE); certo(all(ler(k) == v for k, v in d.items()) and all(ler("c", "cofre", VersionId=v) == b"%d" % i * 300_000 for i, v in enumerate(vs)), "disco retirado: tudo íntegro no SSD")
+    for v in vs: s.delete_object(Bucket="cofre", Key="c", VersionId=v)
     parar(); ligar({**COM, "PAIOL_PORAO_DIAS": str(DIA)}); time.sleep(4); cli("porao", "agora")
     certo(len(frio()) == 1, "padrão da instalação vale só onde o balde não diz o contrário")
     f, = frio(); q = HD + f"/p/blobs/{f[:2]}/{f[2:4]}/{f}"

@@ -36,6 +36,11 @@ type Meta struct {
 	Envio string            `json:"envio,omitempty"`
 	Mod   int64             `json:"mod"` // ms
 	Dados json.RawMessage   `json:"dados,omitempty"`
+	// Versionamento (versoes.go). Ausentes nos objetos gravados sem ele.
+	Vid   string `json:"vid,omitempty"`   // id da versão; "null" = gravado com o versionamento suspenso
+	Seq   int64  `json:"seq,omitempty"`   // ordem de criação entre as versões, em nanossegundos
+	Marca bool   `json:"marca,omitempty"` // marcador de exclusão
+	VCop  string `json:"vcop,omitempty"`  // V da cópia em _versoes, quando difere da V do vigente
 }
 
 func (m *Meta) hora() time.Time { return time.UnixMilli(m.Mod).UTC() }
@@ -148,38 +153,57 @@ func (a *Armazem) confirmar(m *Meta) error {
 			return errSemBlob
 		}
 	}
-	v, err := json.Marshal(m)
-	if err != nil {
-		return err
-	}
-	var apagar string
-	err = a.db.Batch(func(tx *bolt.Tx) error {
-		apagar = ""
-		bk, bl := tx.Bucket(bktMeta), tx.Bucket(bktBlobs)
-		id := chaveIdx(m.B, m.K)
-		if ant := bk.Get(id); ant != nil {
-			var x Meta
-			if err := json.Unmarshal(ant, &x); err != nil {
+	b, k := origem(m.B, m.K)
+	var apagar []string
+	recusado := false
+	err := a.db.Batch(func(tx *bolt.Tx) error {
+		apagar, recusado = nil, false
+		if m.B != bVersoes && !m.Del && !interno(b) {
+			// Uma versão apagada de vez não volta como vigente.
+			if x, err := lerIdx(tx, chaveIdx(bVersoes, chaveVersao(b, k, m.versaoS3()))); err != nil {
 				return err
-			}
-			if x.V >= m.V {
-				if x.Blob != m.Blob {
-					apagar = m.Blob
-				}
-				return nil
-			}
-			if x.Blob != m.Blob {
-				apagar = x.Blob
-				if err := esquecerBlob(tx, x.Blob); err != nil {
-					return err
-				}
+			} else if x != nil && x.Del && m.seq() <= x.Seq {
+				recusado = true
+				sobra, err := acertarDono(tx, m)
+				apagar = append(apagar, sobra)
+				return err
 			}
 		}
-		if m.Blob != "" {
-			if err := bl.Put([]byte(m.Blob), id); err != nil {
+		mexidos := []*Meta{m}
+		x, entrou, err := a.trocarRegistro(tx, m)
+		if err != nil {
+			return err
+		}
+		mexidos = append(mexidos, x)
+		if m.B != bVersoes && m.Vid != "" {
+			// Mesmo com o vigente já mais novo, a versão entra: de duas
+			// gravações simultâneas, nenhuma se perde.
+			if x, _, err = a.trocarRegistro(tx, m.comoVersao()); err != nil {
 				return err
 			}
-			if a.p.dir != "" {
+			mexidos = append(mexidos, x)
+		}
+		if m.B == bVersoes && m.Del && entrou {
+			// Este servidor perdeu a troca do vigente; o reparo traz o novo.
+			id := chaveIdx(b, k)
+			if x, err = lerIdx(tx, id); err != nil {
+				return err
+			}
+			if x.vivo() && x.versaoS3() == m.Vid && x.seq() <= m.Seq {
+				if err := tx.Bucket(bktMeta).Delete(id); err != nil {
+					return err
+				}
+				mexidos = append(mexidos, x)
+			}
+		}
+		for _, x := range mexidos {
+			sobra, err := acertarDono(tx, x)
+			if err != nil {
+				return err
+			}
+			if sobra != "" {
+				apagar = append(apagar, sobra)
+			} else if x == m && m.Blob != "" && a.p.dir != "" {
 				if _, frio, _ := a.achar(m.Blob); frio { // SSD cheio: foi direto ao porão
 					if err := tx.Bucket(bktFrios).Put([]byte(m.Blob), numero(tamCifrado(m.Tam))); err != nil {
 						return err
@@ -187,15 +211,65 @@ func (a *Armazem) confirmar(m *Meta) error {
 				}
 			}
 		}
-		if m.Del && a.apagaJa {
-			return bk.Delete(id)
-		}
-		return bk.Put(id, v)
+		return nil
 	})
-	if err == nil && apagar != "" {
-		a.apagarBlob(apagar)
+	if err != nil {
+		return err
 	}
-	return err
+	for _, id := range apagar {
+		a.apagarBlob(id)
+	}
+	if recusado {
+		return errVersaoApagada
+	}
+	return nil
+}
+
+func lerIdx(tx *bolt.Tx, id []byte) (*Meta, error) {
+	v := tx.Bucket(bktMeta).Get(id)
+	if v == nil {
+		return nil, nil
+	}
+	m := &Meta{}
+	return m, json.Unmarshal(v, m)
+}
+
+// trocarRegistro põe m no índice, se não houver lá um igual ou mais novo.
+// Devolve o que estava antes.
+func (a *Armazem) trocarRegistro(tx *bolt.Tx, m *Meta) (ant *Meta, entrou bool, err error) {
+	id := chaveIdx(m.B, m.K)
+	if ant, err = lerIdx(tx, id); err != nil || ant != nil && ant.V >= m.V {
+		return ant, false, err
+	}
+	if m.Del && a.apagaJa {
+		return ant, true, tx.Bucket(bktMeta).Delete(id)
+	}
+	v, err := json.Marshal(m)
+	if err != nil {
+		return ant, false, err
+	}
+	return ant, true, tx.Bucket(bktMeta).Put(id, v)
+}
+
+// acertarDono aponta o conteúdo de x para um registro que ainda o use. O
+// vigente e a cópia dele em _versoes dividem o mesmo conteúdo; a cópia tem
+// preferência, porque fica quando o vigente muda. Se ninguém mais o usa, tira
+// dos índices e devolve o id, para apagar depois da transação.
+func acertarDono(tx *bolt.Tx, x *Meta) (sobra string, err error) {
+	if x == nil || x.Blob == "" {
+		return "", nil
+	}
+	b, k := origem(x.B, x.K)
+	for _, id := range [][]byte{chaveIdx(bVersoes, chaveVersao(b, k, x.versaoS3())), chaveIdx(b, k)} {
+		r, err := lerIdx(tx, id)
+		if err != nil {
+			return "", err
+		}
+		if r != nil && r.Blob == x.Blob {
+			return "", tx.Bucket(bktBlobs).Put([]byte(x.Blob), id)
+		}
+	}
+	return x.Blob, esquecerBlob(tx, x.Blob)
 }
 
 // descartar remove a cópia local se ela ainda estiver na versão dada.
@@ -212,13 +286,12 @@ func (a *Armazem) descartar(b, k, versao string) error {
 		if err := json.Unmarshal(v, &x); err != nil || x.V != versao {
 			return err
 		}
-		if x.Blob != "" {
-			apagar = x.Blob
-			if err := esquecerBlob(tx, x.Blob); err != nil {
-				return err
-			}
+		if err := bk.Delete(id); err != nil {
+			return err
 		}
-		return bk.Delete(id)
+		var err error
+		apagar, err = acertarDono(tx, &x)
+		return err
 	})
 	if err == nil && apagar != "" {
 		a.apagarBlob(apagar)

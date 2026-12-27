@@ -231,6 +231,113 @@ def seguranca(s, base):
     certo(r.returncode == 1, "recusa segredo fraco")
 
 
+def ids(s, b, **a):
+    """Versões e marcadores: [(chave, versão, vigente, é marcador)]."""
+    r = [(v["Key"], v["VersionId"], v["IsLatest"], m) for p in s.get_paginator("list_object_versions").paginate(Bucket=b, **a) for m, c in ((False, "Versions"), (True, "DeleteMarkers")) for v in p.get(c, [])]
+    return sorted(r)
+
+
+def versoes(s, base):
+    ligar(0, 1)
+    B = "cofre"; le = lambda k, **a: s.get_object(Bucket=B, Key=k, **a)["Body"].read()
+    liga = lambda st, **a: s.put_bucket_versioning(Bucket=B, VersioningConfiguration={"Status": st, **a})
+    s.create_bucket(Bucket=B)
+    certo("Status" not in s.get_bucket_versioning(Bucket=B), "versionamento nasce desligado")
+    s.put_object(Bucket=B, Key="a", Body=b"antigo", Metadata={"x": "1"}); s.put_object(Bucket=B, Key="b", Body=b"b antigo")
+    certo("VersionId" not in s.head_object(Bucket=B, Key="a") and ids(s, B) == [("a", "null", True, False), ("b", "null", True, False)], "objeto de antes é a versão null")
+    certo(erro(lambda: liga("Enabled", MFADelete="Enabled"), "NotImplemented") and erro(lambda: liga("Ligado"), "MalformedXML") and "Status" not in s.get_bucket_versioning(Bucket=B), "MfaDelete e estado inválido são recusados")
+    liga("Enabled")
+    certo(s.get_bucket_versioning(Bucket=B)["Status"] == "Enabled", "ligar o versionamento")
+    v1 = s.put_object(Bucket=B, Key="a", Body=b"um", ContentType="text/plain")["VersionId"]; v2 = s.put_object(Bucket=B, Key="a", Body=b"dois")["VersionId"]
+    g = s.get_object(Bucket=B, Key="a")
+    certo(g["VersionId"] == v2 != v1 and g["Body"].read() == b"dois" and le("a", VersionId=v1) == b"um" and le("a", VersionId="null") == b"antigo", "sobrescrever guarda as versões")
+    h = s.head_object(Bucket=B, Key="a", VersionId="null")
+    certo(h["VersionId"] == "null" and h["Metadata"] == {"x": "1"} and s.head_object(Bucket=B, Key="a", VersionId=v1)["ContentType"] == "text/plain" and le("a", VersionId=v1, Range="bytes=1-") == b"m", "consultar e ler trecho de versão")
+    certo(s.head_object(Bucket=B, Key="b")["VersionId"] == "null", "objeto antigo em balde versionado informa null")
+    certo(erro(lambda: le("a", VersionId="f" * 32), "NoSuchVersion") and erro(lambda: le("a", VersionId="../x"), "InvalidArgument") and erro(lambda: le("b", VersionId=v1), "NoSuchVersion"), "versão inexistente, inválida ou de outro objeto")
+    r = s.delete_object(Bucket=B, Key="a"); mk = r["VersionId"]
+    certo(r["DeleteMarker"] is True and erro(lambda: le("a"), "NoSuchKey") and le("a", VersionId=v2) == b"dois" and [c["Key"] for c in s.list_objects_v2(Bucket=B)["Contents"]] == ["b"], "apagar cria marcador e some da lista")
+    st, _, hd = http(s.generate_presigned_url("get_object", Params={"Bucket": B, "Key": "a"}))
+    certo(st == 404 and hd["x-amz-delete-marker"] == "true" and hd["x-amz-version-id"] == mk, "404 informa o marcador")
+    certo(erro(lambda: le("a", VersionId=mk), "MethodNotAllowed") and erro(lambda: s.head_object(Bucket=B, Key="a", VersionId=mk), "405"), "ler um marcador dá 405")
+    certo(ids(s, B) == sorted([("a", mk, True, True), ("a", v2, False, False), ("a", v1, False, False), ("a", "null", False, False), ("b", "null", True, False)]), "listar versões")
+    for tam in (1, 2, 3): certo(ids(s, B, PaginationConfig={"PageSize": tam}) == ids(s, B), f"listar versões em páginas de {tam}")
+    s.put_object(Bucket=B, Key="novo se não existe", Body=b"1", IfNoneMatch="*"); s.put_object(Bucket=B, Key="p/ação+1", Body=b"1")
+    r = s.delete_object(Bucket=B, Key="novo se não existe"); s.put_object(Bucket=B, Key="novo se não existe", Body=b"2", IfNoneMatch="*")
+    certo(erro(lambda: s.put_object(Bucket=B, Key="novo se não existe", Body=b"3", IfNoneMatch="*"), "PreconditionFailed"), "If-None-Match: marcador conta como inexistente")
+    r = s.list_object_versions(Bucket=B, Delimiter="/")
+    certo([p["Prefix"] for p in r["CommonPrefixes"]] == ["p/"] and [v["Key"] for v in s.list_object_versions(Bucket=B, Prefix="p/")["Versions"]] == ["p/ação+1"], "listar versões por pasta e prefixo")
+    r = s.delete_object(Bucket=B, Key="a", VersionId=mk)
+    certo(r["DeleteMarker"] is True and r["VersionId"] == mk and le("a") == b"dois", "apagar o marcador traz o arquivo de volta")
+    r = s.delete_object(Bucket=B, Key="a", VersionId=v2)
+    certo(r["VersionId"] == v2 and "DeleteMarker" not in r and le("a") == b"um" and erro(lambda: le("a", VersionId=v2), "NoSuchVersion"), "apagar a vigente traz a anterior")
+    r = s.copy_object(Bucket=B, Key="a", CopySource={"Bucket": B, "Key": "a", "VersionId": "null"})
+    certo(le("a") == b"antigo" and r["CopySourceVersionId"] == "null" and s.head_object(Bucket=B, Key="a")["VersionId"] == r["VersionId"] and s.head_object(Bucket=B, Key="a")["Metadata"] == {"x": "1"}, "copiar uma versão antiga por cima")
+    mk = s.delete_object(Bucket=B, Key="b")["VersionId"]
+    certo(erro(lambda: s.copy_object(Bucket=B, Key="c", CopySource={"Bucket": B, "Key": "b", "VersionId": mk}), "InvalidRequest") and erro(lambda: s.copy_object(Bucket=B, Key="c", CopySource={"Bucket": B, "Key": "b"}), "NoSuchKey"), "marcador não serve de origem de cópia")
+    u = s.create_multipart_upload(Bucket=B, Key="mp")["UploadId"]
+    r = s.upload_part_copy(Bucket=B, Key="mp", UploadId=u, PartNumber=1, CopySource={"Bucket": B, "Key": "a", "VersionId": v1})
+    fim = lambda: s.complete_multipart_upload(Bucket=B, Key="mp", UploadId=u, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": r["CopyPartResult"]["ETag"]}]})
+    c = fim()
+    certo(r["CopySourceVersionId"] == v1 and s.head_object(Bucket=B, Key="mp")["VersionId"] == c["VersionId"] == fim()["VersionId"] and le("mp", VersionId=c["VersionId"]) == b"um", "envio em partes devolve a versão")
+    r = s.delete_objects(Bucket=B, Delete={"Objects": [{"Key": "mp"}, {"Key": "mp", "VersionId": c["VersionId"]}, {"Key": "b", "VersionId": mk}, {"Key": "a", "VersionId": "ruim"}]})
+    d = {(x["Key"], x.get("VersionId")): x for x in r["Deleted"]}
+    certo(d[("mp", None)]["DeleteMarker"] and d[("mp", None)]["DeleteMarkerVersionId"] and "DeleteMarker" not in d[("mp", c["VersionId"])] and d[("b", mk)]["DeleteMarkerVersionId"] == mk and [e["Code"] for e in r["Errors"]] == ["NoSuchVersion"] and le("b") == b"b antigo", "apagar vários, com e sem versão")
+
+    liga("Suspended")
+    certo(s.put_object(Bucket=B, Key="s", Body=b"1")["VersionId"] == "null", "suspenso: grava como null"); s.put_object(Bucket=B, Key="s", Body=b"2")
+    s.put_object(Bucket=B, Key="a", Body=b"suspenso")
+    certo(ids(s, B, Prefix="s") == [("s", "null", True, False)] and le("a", VersionId=v1) == b"um" and le("a", VersionId="null") == b"suspenso", "suspenso: só a null é trocada")
+    r = s.delete_object(Bucket=B, Key="a")
+    certo(r["DeleteMarker"] and r["VersionId"] == "null" and le("a", VersionId=v1) == b"um", "suspenso: apagar deixa marcador null")
+    liga("Enabled")
+
+    def ch(nivel):
+        r = cli("chave", "criar", "--nome", "v", "--baldes", B, "--nivel", nivel)
+        return cliente(ak=re.search(r"Acesso:\s+(\S+)", r)[1], sk=re.search(r"Segredo:\s+(\S+)", r)[1])
+    l, e = ch("leitura"), ch("escrita"); N = "AccessDenied"
+    certo(l.get_object(Bucket=B, Key="a", VersionId=v1)["Body"].read() == b"um" and ids(l, B) == ids(s, B) and l.get_bucket_versioning(Bucket=B)["Status"] == "Enabled", "chave de leitura vê versões")
+    certo(erro(lambda: l.delete_object(Bucket=B, Key="a", VersionId=v1), N) and erro(lambda: l.delete_objects(Bucket=B, Delete={"Objects": [{"Key": "a", "VersionId": v1}]}), N), "chave de leitura não apaga versões")
+    certo(all(erro(lambda: c.put_bucket_versioning(Bucket=B, VersioningConfiguration={"Status": "Suspended"}), N) for c in (l, e)), "só o administrador muda o versionamento")
+    certo(erro(lambda: e.list_object_versions(Bucket="docs"), N) and erro(lambda: e.copy_object(Bucket=B, Key="roubo", CopySource={"Bucket": "docs", "Key": "segredo", "VersionId": "null"}), N), "versões de outro balde ficam fora de alcance")
+    cli("balde", "publico", B)
+    certo(http(f"{base}/{B}/s")[0] == 200 and http(f"{base}/{B}/s?versionId=null")[0] == http(f"{base}/{B}?versions")[0] == http(f"{base}/{B}/a?versionId={v1}")[0] == 403, "balde público não mostra versões antigas"); cli("balde", "privado", B)
+
+    s.create_bucket(Bucket="some"); s.put_bucket_versioning(Bucket="some", VersioningConfiguration={"Status": "Enabled"}); antes = len(blobs(0, 1))
+    for i in range(5): s.put_object(Bucket="some", Key="x", Body=os.urandom(1000))
+    s.delete_object(Bucket="some", Key="x")
+    certo(len(blobs(0, 1)) == antes + 5 and "KeyCount" in s.list_objects_v2(Bucket="some") and erro(lambda: s.delete_bucket(Bucket="some"), "BucketNotEmpty"), "balde só com versões antigas não é apagado")
+    boto3.resource("s3", endpoint_url=base, aws_access_key_id=RAIZ, aws_secret_access_key=SEG, region_name="us-east-1").Bucket("some").object_versions.delete()
+    certo(ids(s, "some") == [] and len(blobs(0, 1)) == antes, "apagar todas as versões libera o espaço"); s.delete_bucket(Bucket="some")
+
+    tudo = {(k, v): le(k, VersionId=v) for k, v, _, m in ids(s, B) if not m}; lista = ids(s, B)
+    matar(0, 1); ligar(0, 1)
+    certo(ids(s, B) == lista and all(le(k, VersionId=v) == d for (k, v), d in tudo.items()), "versões sobrevivem a queda brusca")
+    matar(0, 1, signal.SIGTERM)
+
+
+def versoes_cluster(cs, n):
+    B = "cofre"; cs[0].create_bucket(Bucket=B); le = lambda c, k, **a: c.get_object(Bucket=B, Key=k, **a)["Body"].read()
+    ks = [f"k{i}" for i in range(12)]
+    for k in ks: cs[0].put_object(Bucket=B, Key=k, Body=b"antigo " + k.encode())
+    liga = lambda: cs[0].put_bucket_versioning(Bucket=B, VersioningConfiguration={"Status": "Enabled"})
+    certo(erro(liga, "ServiceUnavailable"), "ligar o versionamento exige todos os servidores no ar")
+    ligar(3, n); time.sleep(3.5); liga()
+    v = {k: [cs[j].put_object(Bucket=B, Key=k, Body=f"{k} {j}".encode())["VersionId"] for j in range(4)] for k in ks}
+    certo(all(le(c, k) == f"{k} 3".encode() and le(c, k, VersionId="null") == b"antigo " + k.encode() for c in cs for k in ks), "cluster: ligar vale em todos os servidores, e nada antigo se perde")
+    matar(2, n)
+    for k in ks: cs[0].delete_object(Bucket=B, Key=k, VersionId=v[k][3])
+    for k in ks[:6]: cs[1].delete_object(Bucket=B, Key=k)
+    certo(all(le(cs[1], k) == f"{k} 2".encode() for k in ks[6:]) and all(erro(lambda: le(cs[3], k), "NoSuchKey") for k in ks[:6]), "cluster: um fora, apagar versão e criar marcador")
+    ligar(2, n); lista = ids(cs[0], B)
+    certo(len(lista) == 12 * 4 + 6, "cluster: listar versões")
+    q = []
+    while len(q) < 6 or len(set(q[-6:])) > 1: time.sleep(1); q.append(sum(len(blobs(i, n)) for i in range(n)))  # espera o reparo sossegar
+    matar(0, n)
+    certo(all(ids(cs[i], B) == lista for i in (1, 2, 3)), "cluster: quem voltou conhece as mesmas versões")
+    certo(all(le(cs[2], k) == f"{k} 2".encode() and erro(lambda: le(cs[2], k, VersionId=v[k][3]), "NoSuchVersion") for k in ks[6:]) and all(le(cs[2], k, VersionId=x) == f"{k} {j}".encode() for k in ks for j, x in enumerate(v[k][:3])), "cluster: versão apagada não ressuscita, e as outras estão inteiras")
+
+
 def cluster():
     n = 4
     for i in range(n): ligar(i, n)
@@ -282,6 +389,7 @@ def cluster():
     ps = [{"PartNumber": j + 1, "ETag": cs[j].upload_part(Bucket="nuvem", Key="mp", UploadId=u, PartNumber=j + 1, Body=g[j * (20 << 20):(j + 1) * (20 << 20)])["ETag"]} for j in range(3)]
     cs[2].complete_multipart_upload(Bucket="nuvem", Key="mp", UploadId=u, MultipartUpload={"Parts": ps})
     certo(cs[0].get_object(Bucket="nuvem", Key="mp")["Body"].read() == g, "partes enviadas a servidores diferentes")
+    versoes_cluster(cs, n)
     print(cli("estado", i=0, n=n))
 
 
@@ -289,6 +397,8 @@ def expansao():
     """Um servidor vira três, sem perder nada."""
     d = f"{TMP}/c1/0"
     ligar(0, 1); s = cliente()
+    lv = lambda c: {(k, v, a, m): None if m else c.get_object(Bucket="cofre", Key=k, VersionId=v)["Body"].read() for k, v, a, m in ids(c, "cofre")}
+    vers = lv(s)
     antes = {c["Key"]: s.get_object(Bucket="fotos", Key=c["Key"])["Body"].read() for c in s.list_objects_v2(Bucket="fotos")["Contents"]}
     matar(0, 1, signal.SIGTERM)
     os.makedirs(f"{TMP}/c3"); shutil.copytree(d, f"{TMP}/c3/0")
@@ -302,12 +412,13 @@ def expansao():
     time.sleep(3)
     matar(0, 3)  # o servidor original some
     certo({x["Key"]: c.get_object(Bucket="fotos", Key=x["Key"])["Body"].read() for x in c.list_objects_v2(Bucket="fotos")["Contents"]} == antes, "de 1 para 3 servidores: dados migrados, original pode cair")
+    certo(len(vers) > 5 and lv(c) == vers, "de 1 para 3 servidores: versões migradas")
 
 
 try:
     ligar(0, 1)
     s = cliente(); base = "http://127.0.0.1:9200"
-    basico(s, base); seguranca(s, base); cluster(); expansao()
+    basico(s, base); seguranca(s, base); versoes(s, base); cluster(); expansao()
     logs = "".join(open(f"{TMP}/{f}").read() for f in os.listdir(TMP) if f.startswith("log"))
     certo("falha inesperada" not in logs and "DATA RACE" not in logs, "nenhuma falha inesperada nos registros")
     certo(SEG not in logs and "X-Amz-Signature" not in logs, "registros não vazam segredos")

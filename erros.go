@@ -38,6 +38,8 @@ var (
 	eSemEnvio               = &Erro{"NoSuchUpload", "Este envio em partes não existe.", 404}
 	eSemBalde               = &Erro{"NoSuchBucket", "Este balde não existe.", 404}
 	eSemObjeto              = &Erro{"NoSuchKey", "Este objeto não existe.", 404}
+	eSemVersao              = &Erro{"NoSuchVersion", "Esta versão não existe.", 404}
+	eMarcador               = &Erro{"MethodNotAllowed", "Esta versão é um marcador de exclusão: não tem conteúdo.", 405}
 	eNomeBalde              = &Erro{"InvalidBucketName", "Nome de balde inválido.", 400}
 	eBaldeExiste            = &Erro{"BucketAlreadyOwnedByYou", "Este balde já existe.", 409}
 	eBaldeCheio             = &Erro{"BucketNotEmpty", "O balde não está vazio.", 409}

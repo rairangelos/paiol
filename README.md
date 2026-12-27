@@ -11,7 +11,7 @@ Armazenamento de arquivos para o seu próprio servidor, compatível com a API do
 
 > **Versão 0.2.** Passa nos testes deste repositório, mas ainda não tem histórico de uso real. Mantenha um backup separado.
 
-**Neste guia:** [O que ele faz](#o-que-ele-faz) · [Instalar](#instalar-em-um-servidor) · [Usar](#usar) · [Comandos](#comandos) · [Porão](#porão-arquivos-parados-em-um-disco-mais-barato) · [Vários servidores](#crescer-para-vários-servidores) · [Segurança](#segurança) · [Backup](#backup) · [Atualizar](#atualizar) · [Resolver problemas](#resolver-problemas) · [Desinstalar](#desinstalar) · [Configuração](#configuração)
+**Neste guia:** [O que ele faz](#o-que-ele-faz) · [Instalar](#instalar-em-um-servidor) · [Usar](#usar) · [Comandos](#comandos) · [Versões](#versões-desfazer-uma-troca-ou-exclusão) · [Porão](#porão-arquivos-parados-em-um-disco-mais-barato) · [Vários servidores](#crescer-para-vários-servidores) · [Segurança](#segurança) · [Backup](#backup) · [Atualizar](#atualizar) · [Resolver problemas](#resolver-problemas) · [Desinstalar](#desinstalar) · [Configuração](#configuração)
 
 ## O que ele faz
 
@@ -25,6 +25,7 @@ Armazenamento de arquivos para o seu próprio servidor, compatível com a API do
 | Envio direto do navegador | regras de CORS por balde |
 | Criptografia | todo conteúdo cifrado no disco (AES-256-GCM) |
 | Conferência | MD5, SHA e CRC no envio; dano no disco é detectado na leitura e numa vistoria semanal |
+| Versões | guarda o que foi sobrescrito ou apagado, para poder voltar atrás (opcional, por balde) |
 | Porão | arquivos parados descem para o HD e voltam ao SSD quando usados (opcional) |
 | Cluster | 3 cópias de cada arquivo, conserto automático quando um servidor volta |
 | HTTPS | certificado automático com Caddy |
@@ -136,6 +137,35 @@ alias paiol='sudo docker compose --project-directory ~/paiol exec paiol /paiol' 
 | `paiol porao esvaziar` | traz tudo de volta ao SSD, para retirar o HD |
 | `paiol ajuda` | lista os comandos |
 
+## Versões: desfazer uma troca ou exclusão
+
+Opcional, por balde, e desligado de fábrica. Com o versionamento ligado, sobrescrever um arquivo guarda o anterior, e apagar só o esconde. Ligue com a chave de administrador:
+
+```sh
+alias s3api='aws --endpoint-url https://arquivos.exemplo.com.br s3api'
+s3api put-bucket-versioning --bucket fotos --versioning-configuration Status=Enabled
+```
+
+| Para | Comando |
+|---|---|
+| ver as versões | `s3api list-object-versions --bucket fotos --prefix gato.jpg` |
+| baixar uma versão antiga | `s3api get-object --bucket fotos --key gato.jpg --version-id ID gato.jpg` |
+| voltar a uma versão antiga | `s3api copy-object --bucket fotos --key gato.jpg --copy-source "fotos/gato.jpg?versionId=ID"` |
+| recuperar um arquivo apagado | `s3api delete-object --bucket fotos --key gato.jpg --version-id ID`, com o ID do marcador de exclusão (`DeleteMarkers` na lista) |
+| apagar uma versão de vez | o mesmo comando, com o ID da versão |
+| parar de guardar versões novas | `s3api put-bucket-versioning --bucket fotos --versioning-configuration Status=Suspended` |
+
+Bom saber:
+
+- **Cada versão ocupa o espaço de um arquivo inteiro.** Nada é apagado sozinho: remova as versões que não quiser mais.
+- O que já estava no balde não se perde: vira a versão `null`.
+- Depois de ligado, dá para suspender, mas não para desligar. Suspenso, as versões guardadas ficam, e as gravações novas trocam só a versão `null`.
+- Uma chave de `escrita` também pode apagar versões de vez. O versionamento protege de enganos, não de uma chave roubada: mantenha o [backup](#backup).
+- Um balde só pode ser removido depois de apagadas todas as versões e marcadores.
+- Em cluster, ligar exige todos os servidores no ar e atualizados, e leva alguns segundos.
+- **Não volte para uma versão anterior do Paiol depois de ligar:** ela não entende as versões e pode apagar arquivos.
+- Exclusão com segundo fator (`MfaDelete`) não existe aqui e é recusada.
+
 ## Porão: arquivos parados em um disco mais barato
 
 Opcional e desligado de fábrica. Precisa de um segundo disco, de preferência um HD.
@@ -214,7 +244,7 @@ git pull
 sudo ./instalar.sh
 ```
 
-O instalador já traz suas respostas anteriores: é só confirmar com Enter. Os arquivos ficam no lugar, e o serviço para por alguns segundos. Em cluster, atualize todos os servidores no mesmo momento. Não volte para uma versão anterior depois de usar o Porão: ela não enxerga os arquivos que estão no HD.
+O instalador já traz suas respostas anteriores: é só confirmar com Enter. Os arquivos ficam no lugar, e o serviço para por alguns segundos. Em cluster, atualize todos os servidores no mesmo momento. Não volte para uma versão anterior depois de usar o Porão, porque ela não enxerga os arquivos que estão no HD, nem depois de ligar o [versionamento](#versões-desfazer-uma-troca-ou-exclusão) em algum balde, porque ela pode apagar versões guardadas.
 
 ## Resolver problemas
 
@@ -247,7 +277,7 @@ Isso para o Paiol e **mantém os arquivos**, nas pastas `PAIOL_PASTA_DADOS` e `P
 
 ## O que não tem
 
-Versionamento, regras de expiração (e a API de Lifecycle do S3; o Porão é configurado pela linha de comando), trava de objetos, etiquetas, políticas em JSON, ACL por arquivo, KMS, envio por formulário HTML e painel web. Pedidos desses recursos recebem erro claro (`NotImplemented`), em vez de serem ignorados. Gravação condicional (`If-None-Match`) funciona só com um servidor.
+Regras de expiração (e a API de Lifecycle do S3; o Porão é configurado pela linha de comando), trava de objetos, etiquetas, políticas em JSON, ACL por arquivo, KMS, envio por formulário HTML e painel web. Pedidos desses recursos recebem erro claro (`NotImplemented`), em vez de serem ignorados. Gravação condicional (`If-None-Match`) funciona só com um servidor.
 
 ## Configuração
 
@@ -284,4 +314,4 @@ sudo python3 testes/porao.py ./paiol                    # Porão, com dois disco
 sudo python3 testes/carga.py ./paiol                    # mede o impacto nos usuários
 ```
 
-`s3.go` traz a API; `auth.go`, as assinaturas; `cluster.go`, a replicação; `armazem.go`, o disco; `porao.go`, o Porão; `cripto.go`, a cifra. Dependências em `terceiros/`: [bbolt](https://github.com/etcd-io/bbolt) (MIT) e golang.org/x/sys (BSD).
+`s3.go` traz a API; `auth.go`, as assinaturas; `cluster.go`, a replicação; `armazem.go`, o disco; `versoes.go`, o versionamento; `porao.go`, o Porão; `cripto.go`, a cifra. Dependências em `terceiros/`: [bbolt](https://github.com/etcd-io/bbolt) (MIT) e golang.org/x/sys (BSD).

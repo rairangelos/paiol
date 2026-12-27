@@ -44,6 +44,8 @@ type Cluster struct {
 	// sinais para a tela de estado
 	corrompidos atomic.Int64
 	ultReparo   atomic.Int64
+	// versiona diz o estado do versionamento de um balde ("" = nunca ligado).
+	versiona func(ctx context.Context, balde string) (string, error)
 }
 
 var errQuorum = errors.New("servidores insuficientes no ar para garantir a operação")
@@ -85,6 +87,7 @@ func (c *Cluster) ordem(b, k string) []*No {
 	if c.unico() {
 		return c.nos
 	}
+	b, k = origem(b, k) // as versões moram junto do objeto
 	type p struct {
 		n *No
 		h [32]byte
@@ -455,13 +458,14 @@ func (c *Cluster) registro(ctx context.Context, b, k string) (*Meta, error) {
 	return m, nil
 }
 
-// ler devolve o registro vigente ou errNaoExiste.
+// ler devolve o registro vigente ou errNaoExiste. Marcador de exclusão conta
+// como inexistente, menos em _versoes, onde ele é um item como os outros.
 func (c *Cluster) ler(ctx context.Context, b, k string) (*Meta, error) {
 	m, err := c.registro(ctx, b, k)
 	if err != nil {
 		return nil, err
 	}
-	if m == nil || m.Del {
+	if !m.vivo() || m.Marca && b != bVersoes {
 		return nil, errNaoExiste
 	}
 	return m, nil
@@ -478,14 +482,20 @@ func proximaVersao(ant *Meta) string {
 }
 
 func (c *Cluster) trava(b, k string) *sync.Mutex {
+	b, k = origem(b, k)
 	h := fnv.New32a()
 	h.Write([]byte(b + "\x00" + k))
 	return &c.travas[h.Sum32()%256]
 }
 
-// publicar grava o registro na maioria dos donos dados.
+// publicar grava o registro na maioria dos donos dados. Em balde versionado,
+// cada gravação vira uma versão e a exclusão vira um marcador.
 func (c *Cluster) publicar(ctx context.Context, m *Meta, nos []*No, cond func(*Meta) error) error {
 	ctx = context.WithoutCancel(ctx) // cliente que desiste não deixa gravação pela metade
+	est, err := c.estadoVersoes(ctx, m.B)
+	if err != nil {
+		return err
+	}
 	if c.unico() {
 		t := c.trava(m.B, m.K)
 		t.Lock()
@@ -497,17 +507,41 @@ func (c *Cluster) publicar(ctx context.Context, m *Meta, nos []*No, cond func(*M
 	}
 	if cond != nil {
 		vig := ant
-		if vig != nil && vig.Del {
+		if !vig.vivo() || vig.Marca {
 			vig = nil
 		}
 		if err := cond(vig); err != nil {
 			return err
 		}
 	}
-	m.V = proximaVersao(ant)
+	if est != "" && m.Del {
+		m.Del, m.Marca = false, true
+	}
+	if m.V == "" {
+		m.V = proximaVersao(ant)
+		if est != "" {
+			m.numerar(est)
+		}
+	} else if ant != nil && ant.V >= m.V && (ant.Del || ant.seq() < m.Seq) {
+		// Número reservado antes, e o que passou na frente já foi apagado: esta
+		// é a versão mais nova que existe, então é ela a vigente.
+		m.VCop, m.V = m.V, versaoTroca(ant.V)
+	}
+	if m.Vid != "" && m.Vid != vidNulo && ant.vivo() && ant.Vid == "" {
+		// O objeto de antes do versionamento vira a versão "null". Precisa
+		// estar a salvo na maioria antes de deixar de ser o vigente.
+		if err := c.espalhar(ctx, ant.comoVersao(), c.donos(m.B, m.K)); err != nil {
+			return err
+		}
+	}
+	return c.espalhar(ctx, m, nos)
+}
+
+// espalhar confirma o registro nos servidores dados e exige a maioria.
+func (c *Cluster) espalhar(ctx context.Context, m *Meta, nos []*No) error {
 	ch := make(chan error, len(nos))
 	for _, n := range nos {
-		go func() { ch <- c.noConfirmar(ctx, n, m) }()
+		go func() { ch <- c.entregar(ctx, n, m) }()
 	}
 	ok, falhas := 0, c.copias-len(nos)
 	var ult error
@@ -755,7 +789,8 @@ func (c *Cluster) abrir(ctx context.Context, m *Meta, de, tam int64) (*leitor, e
 		l.resta = 0
 		return l, nil
 	}
-	ch, err := desembrulhar(c.kek, m.Chave, m.B+"\x00"+m.K)
+	b, k := origem(m.B, m.K)
+	ch, err := desembrulhar(c.kek, m.Chave, b+"\x00"+k)
 	if err != nil {
 		return nil, err
 	}
@@ -901,7 +936,7 @@ func (c *Cluster) listar(ctx context.Context, b, prefixo, desde string, f func(*
 		sort.Strings(ks)
 		prox := limite + "\x00"
 		for _, k := range ks {
-			if k < desde || junto[k].Del {
+			if k < desde || junto[k].Del || junto[k].Marca && b != bVersoes {
 				continue
 			}
 			pula, parar := f(junto[k])
@@ -942,6 +977,7 @@ type Estado struct {
 	Hora        int64  `json:"hora"`
 	Config      string `json:"config"`
 	Erro        string `json:"erro,omitempty"`
+	Versiona    bool   `json:"versiona"` // entende versionamento; falta em servidor desatualizado
 }
 
 func (c *Cluster) config() string {
@@ -960,7 +996,7 @@ func (c *Cluster) estadoLocal() Estado {
 		e.Frios, e.FriosTam = c.arm.friosCache()
 		e.PoraoLivre, e.PoraoTotal = discoDe(c.arm.p.dir)
 	}
-	return Estado{Frios: e.Frios, FriosTam: e.FriosTam, PoraoLivre: e.PoraoLivre, PoraoTotal: e.PoraoTotal, Servidor: c.eu.url, NoAr: true, Livre: l, Total: t, Corrompidos: c.corrompidos.Load(), Reparo: c.ultReparo.Load(), Hora: time.Now().UnixMilli(), Config: c.config()}
+	return Estado{Frios: e.Frios, FriosTam: e.FriosTam, PoraoLivre: e.PoraoLivre, PoraoTotal: e.PoraoTotal, Servidor: c.eu.url, NoAr: true, Livre: l, Total: t, Corrompidos: c.corrompidos.Load(), Reparo: c.ultReparo.Load(), Hora: time.Now().UnixMilli(), Config: c.config(), Versiona: true}
 }
 
 func (c *Cluster) estados(ctx context.Context) []Estado {
@@ -1003,18 +1039,50 @@ func (c *Cluster) saudavel(ctx context.Context) bool {
 	return fora < c.escrita() && c.copias-fora >= c.escrita()
 }
 
-func (c *Cluster) enviarCopia(ctx context.Context, n *No, m *Meta) error {
-	if m.Blob != "" {
-		f, err := c.arm.abrirBlob(m.Blob, 0)
+// entregar confirma o registro em um servidor. Se faltar lá o conteúdo, leva
+// uma cópia, de preferência a deste servidor. Confirmar primeiro evita mandar
+// duas vezes o mesmo conteúdo: o vigente e a versão dele o dividem.
+func (c *Cluster) entregar(ctx context.Context, n *No, m *Meta) error {
+	err := c.noConfirmar(ctx, n, m)
+	var re *erroRemoto
+	if m.Blob == "" || c.unico() || !errors.Is(err, errSemBlob) && !(errors.As(err, &re) && re.msg == errSemBlob.Error()) {
+		return err
+	}
+	levar := func(o *No) error {
+		var r io.ReadCloser
+		var err error
+		if o.local {
+			r, err = c.arm.abrirBlob(m.Blob, 0)
+		} else {
+			r, err = c.noLerBlob(ctx, o, m.Blob, 0)
+		}
 		if err != nil {
 			return err
 		}
-		defer f.Close()
-		if _, _, err := c.noGravarBlob(ctx, n, m.Blob, f, m.Sha); err != nil {
-			return err
+		defer r.Close()
+		_, _, err = c.noGravarBlob(ctx, n, m.Blob, r, m.Sha)
+		return err
+	}
+	fontes := []*No{c.eu}
+	for _, o := range c.ordem(m.B, m.K) {
+		if !o.local {
+			fontes = append(fontes, o)
 		}
 	}
-	return c.noConfirmar(ctx, n, m)
+	err = errNaoExiste
+	for _, o := range fontes {
+		if o == n {
+			continue
+		}
+		e := levar(o)
+		if e == nil {
+			return c.noConfirmar(ctx, n, m)
+		}
+		if !errors.Is(e, errNaoExiste) {
+			err = e
+		}
+	}
+	return err
 }
 
 // reparar compara as cópias locais com os outros donos e envia o que falta.
@@ -1064,7 +1132,7 @@ func (c *Cluster) reparar(ctx context.Context) (enviados int, completo bool) {
 				if v >= m.V || (v == "" && velha) {
 					continue
 				}
-				if err := c.enviarCopia(ctx, n, m); err != nil {
+				if err := c.entregar(ctx, n, m); err != nil {
 					// O item pode ter mudado enquanto isso; a próxima rodada resolve.
 					todos, completo = false, false
 					if !errors.Is(err, errNaoExiste) {
@@ -1121,6 +1189,9 @@ func (c *Cluster) vistoriar(ctx context.Context) (ruins, curados int) {
 			if m.Blob == "" {
 				continue
 			}
+			if d, err := c.arm.donoDoBlob(m.Blob); err == nil && d != nil && (d.B != m.B || d.K != m.K) {
+				continue // conteúdo dividido com a versão, que é quem o confere
+			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -1141,7 +1212,8 @@ func (c *Cluster) vistoriar(ctx context.Context) (ruins, curados int) {
 			if curou {
 				curados++
 			}
-			slog.Error("arquivo danificado no disco", "balde", m.B, "objeto", m.K, "recuperado", curou)
+			b, k := origem(m.B, m.K)
+			slog.Error("arquivo danificado no disco", "balde", b, "objeto", k, "recuperado", curou)
 		}
 		return nil
 	})

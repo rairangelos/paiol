@@ -45,6 +45,7 @@ type Balde struct {
 	Publico bool        `json:"publico,omitempty"`
 	Porao   *float64    `json:"porao,omitempty"` // dias; nil = padrão da instalação, 0 = desligado
 	Cors    []RegraCors `json:"cors,omitempty"`
+	Versoes string      `json:"versoes,omitempty"` // Enabled, Suspended ou vazio (nunca ligado)
 }
 
 type RegraCors struct {
@@ -79,6 +80,17 @@ func novoServidor(cfg *Config, c *Cluster) *Servidor {
 	s.chaves.ttl = 5 * time.Second
 	s.baldes.ttl = 5 * time.Second
 	s.saude.ttl = 2 * time.Second
+	c.versiona = func(ctx context.Context, balde string) (string, error) {
+		ler := s.balde
+		if c.unico() {
+			ler = s.lerBalde // consulta local e barata: a mudança vale na hora
+		}
+		b, err := ler(ctx, balde)
+		if err != nil {
+			return "", err
+		}
+		return b.Versoes, nil
+	}
 	return s
 }
 
@@ -336,6 +348,8 @@ func (s *Servidor) atender(w *resposta, r *http.Request, nome *string) error {
 			return eAcesso
 		case r.Method == "DELETE" && so():
 			return s.apagarBalde(w, r, balde)
+		case r.Method == "PUT" && so("versioning"):
+			return s.gravarVersionamento(w, r, balde, as)
 		case r.Method == "PUT" && so("cors"):
 			return s.gravarCors(w, r, balde, as)
 		case r.Method == "DELETE" && so("cors"):
@@ -343,12 +357,12 @@ func (s *Servidor) atender(w *resposta, r *http.Request, nome *string) error {
 		}
 		return eNaoImplementado
 	}
-	if len(chave) > 1024 || !utf8.ValidString(chave) || strings.Contains(chave, "\x00") {
+	if !nomeObjetoOK(chave) {
 		return eNomeObjeto
 	}
 	switch {
-	case leitura && (so() || so("partNumber") && q.Get("partNumber") == "1"):
-		return s.baixar(w, r, balde, chave, quem)
+	case leitura && (so() || so("versionId") || (so("partNumber") || so("partNumber", "versionId")) && q.Get("partNumber") == "1"):
+		return s.baixar(w, r, balde, chave, bd, quem)
 	case r.Method == "GET" && so("uploadId"):
 		return s.listarPartes(w, r, balde, chave)
 	case r.Method == "PUT" && so():
@@ -364,14 +378,14 @@ func (s *Servidor) atender(w *resposta, r *http.Request, nome *string) error {
 		return s.concluirEnvio(w, r, balde, chave, as)
 	case r.Method == "DELETE" && so("uploadId"):
 		return s.cancelarEnvio(w, r, balde, chave)
-	case r.Method == "DELETE" && so():
-		if err := s.c.apagar(ctx, balde, chave); err != nil {
-			return err
-		}
-		w.WriteHeader(204)
-		return nil
+	case r.Method == "DELETE" && (so() || so("versionId")):
+		return s.apagarUm(w, r, balde, chave)
 	}
 	return eNaoImplementado
+}
+
+func nomeObjetoOK(k string) bool {
+	return k != "" && len(k) <= 1024 && utf8.ValidString(k) && !strings.Contains(k, "\x00")
 }
 
 // ---------- baldes ----------
@@ -380,6 +394,14 @@ func (s *Servidor) balde(ctx context.Context, nome string) (*Balde, error) {
 	if b, ok := s.baldes.pegar(nome); ok {
 		return b, nil
 	}
+	b, err := s.lerBalde(ctx, nome)
+	if err == nil {
+		s.baldes.por(nome, b)
+	}
+	return b, err
+}
+
+func (s *Servidor) lerBalde(ctx context.Context, nome string) (*Balde, error) {
 	m, err := s.c.ler(ctx, bBaldes, nome)
 	if errors.Is(err, errNaoExiste) {
 		return nil, eSemBalde
@@ -390,7 +412,6 @@ func (s *Servidor) balde(ctx context.Context, nome string) (*Balde, error) {
 	if err := json.Unmarshal(m.Dados, b); err != nil {
 		return nil, err
 	}
-	s.baldes.por(nome, b)
 	return b, nil
 }
 
@@ -446,7 +467,11 @@ func (s *Servidor) removerBalde(ctx context.Context, nome string) error {
 		return err
 	}
 	vazio := true
-	if err := s.c.listar(ctx, nome, "", "", func(*Meta) (string, bool) { vazio = false; return "", true }); err != nil {
+	achou := func(*Meta) (string, bool) { vazio = false; return "", true }
+	if err := s.c.listar(ctx, nome, "", "", achou); err != nil {
+		return err
+	}
+	if err := s.c.listar(ctx, bVersoes, nome+"\x00", "", achou); err != nil { // versões antigas e marcadores contam
 		return err
 	}
 	if !vazio {
@@ -506,10 +531,9 @@ func (s *Servidor) baldeGET(w http.ResponseWriter, r *http.Request, nome string,
 			V       string   `xml:",chardata"`
 		}{X: xmlnsS3, V: reg})
 	case so("versioning"):
-		return escreverXML(w, 200, struct {
-			XMLName xml.Name `xml:"VersioningConfiguration"`
-			X       string   `xml:"xmlns,attr"`
-		}{X: xmlnsS3})
+		return escreverXML(w, 200, xmlVersionamento{X: xmlnsS3, Status: bd.Versoes})
+	case so("versions"):
+		return s.listarVersoes(w, r, nome)
 	case so("uploads"):
 		return s.listarEnvios(w, r, nome)
 	case so("cors"):
@@ -541,23 +565,32 @@ func depoisDoPrefixo(p string) string {
 	return "\xff\xff\xff\xff\xff"
 }
 
+// opcoesLista lê max-keys e encoding-type, comuns às listagens.
+func opcoesLista(q url.Values) (lim int, cod func(string) string, err error) {
+	lim = 1000
+	if v := q.Get("max-keys"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return 0, nil, eArgumento
+		}
+		lim = min(n, 1000)
+	}
+	switch q.Get("encoding-type") {
+	case "":
+		return lim, func(x string) string { return x }, nil
+	case "url":
+		return lim, func(x string) string { return codURI(x, false) }, nil
+	}
+	return 0, nil, eArgumento
+}
+
 func (s *Servidor) listarObjetos(w http.ResponseWriter, r *http.Request, nome string) error {
 	q := r.URL.Query()
 	v2 := q.Get("list-type") == "2"
 	prefixo, delim := q.Get("prefix"), q.Get("delimiter")
-	max := 1000
-	if v := q.Get("max-keys"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 0 {
-			return eArgumento
-		}
-		max = min(n, 1000)
-	}
-	cod := func(x string) string { return x }
-	if e := q.Get("encoding-type"); e == "url" {
-		cod = func(x string) string { return codURI(x, false) }
-	} else if e != "" {
-		return eArgumento
+	max, cod, err := opcoesLista(q)
+	if err != nil {
+		return err
 	}
 	depois := q.Get("marker")
 	if v2 {
@@ -663,8 +696,17 @@ func (s *Servidor) apagarVarios(w http.ResponseWriter, r *http.Request, balde st
 	if xml.Unmarshal(corpo, &p) != nil || len(p.Object) == 0 || len(p.Object) > 1000 {
 		return eXML
 	}
-	type xk struct{ Key string }
-	type xe struct{ Key, Code, Message string }
+	type xk struct {
+		Key                   string
+		VersionId             string `xml:",omitempty"`
+		DeleteMarker          bool   `xml:",omitempty"`
+		DeleteMarkerVersionId string `xml:",omitempty"`
+	}
+	type xe struct {
+		Key           string
+		VersionId     string `xml:",omitempty"`
+		Code, Message string
+	}
 	var res struct {
 		XMLName xml.Name `xml:"DeleteResult"`
 		X       string   `xml:"xmlns,attr"`
@@ -673,16 +715,28 @@ func (s *Servidor) apagarVarios(w http.ResponseWriter, r *http.Request, balde st
 	}
 	res.X = xmlnsS3
 	erros := make([]error, len(p.Object))
-	vagas := make(chan struct{}, 16)
+	feitos := make([]*Meta, len(p.Object))
+	// Versões da mesma chave vão uma depois da outra: apagar a vigente traz a
+	// anterior de volta, e ao mesmo tempo uma atrapalharia a outra.
+	porChave := map[string][]int{}
 	for i, o := range p.Object {
+		porChave[o.Key] = append(porChave[o.Key], i)
+	}
+	vagas := make(chan struct{}, 16)
+	for chave, is := range porChave {
 		vagas <- struct{}{}
 		go func() {
 			defer func() { <-vagas }()
-			if o.VersionId != "" && o.VersionId != "null" {
-				erros[i] = eNaoImplementado
-				return
+			for _, i := range is {
+				vid := p.Object[i].VersionId
+				if !nomeObjetoOK(chave) {
+					erros[i] = eNomeObjeto
+				} else if vid != "" && !reVid.MatchString(vid) {
+					erros[i] = eSemVersao
+				} else {
+					feitos[i], erros[i] = s.apagarObjeto(r.Context(), balde, chave, vid)
+				}
 			}
-			erros[i] = s.c.apagar(r.Context(), balde, o.Key)
 		}()
 	}
 	for range cap(vagas) {
@@ -691,9 +745,13 @@ func (s *Servidor) apagarVarios(w http.ResponseWriter, r *http.Request, balde st
 	for i, o := range p.Object {
 		if erros[i] != nil {
 			e := paraErro(erros[i])
-			res.Error = append(res.Error, xe{o.Key, e.Cod, e.Msg})
+			res.Error = append(res.Error, xe{o.Key, o.VersionId, e.Cod, e.Msg})
 		} else if !p.Quiet {
-			res.Deleted = append(res.Deleted, xk{o.Key})
+			d := xk{Key: o.Key, VersionId: o.VersionId}
+			if m := feitos[i]; m != nil && m.Marca {
+				d.DeleteMarker, d.DeleteMarkerVersionId = true, m.versaoS3()
+			}
+			res.Deleted = append(res.Deleted, d)
 		}
 	}
 	return escreverXML(w, 200, res)
@@ -940,6 +998,7 @@ func (s *Servidor) enviar(w http.ResponseWriter, r *http.Request, balde, chave s
 	}
 	w.Header().Set("ETag", `"`+m.ETag+`"`)
 	w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
+	porVersao(w, m)
 	porSoma(w, m)
 	w.WriteHeader(200)
 	return nil
@@ -964,14 +1023,6 @@ func porSoma(w http.ResponseWriter, m *Meta) {
 		w.Header().Set("X-Amz-Checksum-"+a, v)
 		w.Header().Set("X-Amz-Checksum-Type", "FULL_OBJECT")
 	}
-}
-
-func (s *Servidor) lerObjeto(ctx context.Context, b, k string) (*Meta, error) {
-	m, err := s.c.ler(ctx, b, k)
-	if errors.Is(err, errNaoExiste) {
-		return nil, eSemObjeto
-	}
-	return m, err
 }
 
 func lerFaixa(h string, tam int64) (de, ate int64, tem bool, err error) {
@@ -1011,18 +1062,28 @@ func lerFaixa(h string, tam int64) (de, ate int64, tem bool, err error) {
 	return de, ate, true, nil
 }
 
-func (s *Servidor) baixar(w http.ResponseWriter, r *http.Request, balde, chave string, quem *Quem) error {
+func (s *Servidor) baixar(w http.ResponseWriter, r *http.Request, balde, chave string, bd *Balde, quem *Quem) error {
 	ctx := r.Context()
 	q := r.URL.Query()
+	vid, err := versaoPedida(q)
+	if err != nil {
+		return err
+	}
 	for tentativa := 0; ; tentativa++ {
-		m, err := s.lerObjeto(ctx, balde, chave)
+		m, err := s.lerObjeto(ctx, balde, chave, vid)
 		if err != nil {
 			if quem.Anon && errors.Is(err, eSemObjeto) {
 				return eAcesso
 			}
+			if m != nil {
+				porVersao(w, m)
+			}
 			return err
 		}
 		h := w.Header()
+		if m.Vid != "" || vid != "" || bd.Versoes != "" {
+			h.Set("X-Amz-Version-Id", m.versaoS3())
+		}
 		h.Set("ETag", `"`+m.ETag+`"`)
 		h.Set("Last-Modified", m.hora().Format(http.TimeFormat))
 		if v, ok := m.H["Cache-Control"]; ok {
@@ -1106,13 +1167,18 @@ func (s *Servidor) baixar(w http.ResponseWriter, r *http.Request, balde, chave s
 	}
 }
 
-func (s *Servidor) origemCopia(r *http.Request, quem *Quem) (*Meta, error) {
+func (s *Servidor) origemCopia(w http.ResponseWriter, r *http.Request, quem *Quem) (*Meta, error) {
 	v := r.Header.Get("X-Amz-Copy-Source")
 	v, consulta, temQ := strings.Cut(v, "?")
-	if temQ && consulta != "versionId=null" {
-		return nil, eNaoImplementado
+	q, err := url.ParseQuery(consulta)
+	if err != nil || temQ && (len(q) != 1 || !q.Has("versionId")) {
+		return nil, eArgumento
 	}
-	v, err := url.PathUnescape(v)
+	vid, err := versaoPedida(q)
+	if err != nil {
+		return nil, err
+	}
+	v, err = url.PathUnescape(v)
 	if err != nil {
 		return nil, eArgumento
 	}
@@ -1126,9 +1192,14 @@ func (s *Servidor) origemCopia(r *http.Request, quem *Quem) (*Meta, error) {
 	if _, err := s.balde(r.Context(), b); err != nil {
 		return nil, err
 	}
-	m, err := s.lerObjeto(r.Context(), b, k)
-	if err != nil {
+	m, err := s.lerObjeto(r.Context(), b, k, vid)
+	if errors.Is(err, eMarcador) {
+		return nil, &Erro{"InvalidRequest", "A origem da cópia é um marcador de exclusão.", 400}
+	} else if err != nil {
 		return nil, err
+	}
+	if m.Vid != "" || vid != "" {
+		w.Header().Set("X-Amz-Copy-Source-Version-Id", m.versaoS3())
 	}
 	h := r.Header
 	seg := m.hora().Truncate(time.Second)
@@ -1148,8 +1219,11 @@ func (s *Servidor) origemCopia(r *http.Request, quem *Quem) (*Meta, error) {
 }
 
 // demorado executa f. Se passar de 5 s, responde 200 e manda espaços para a
-// conexão não cair, como o S3 faz; um erro depois disso vai no corpo.
-func demorado(w http.ResponseWriter, f func() (any, error)) error {
+// conexão não cair, como o S3 faz; um erro depois disso vai no corpo. m é o
+// registro que f grava. Se a versão dele já foi reservada, sai no cabeçalho
+// mesmo quando a resposta começa antes do fim.
+func demorado(w http.ResponseWriter, m *Meta, f func() (any, error)) error {
+	reservada := Meta{Vid: m.Vid}
 	type res struct {
 		v any
 		e error
@@ -1175,6 +1249,7 @@ func demorado(w http.ResponseWriter, f func() (any, error)) error {
 				if r.e != nil {
 					return r.e
 				}
+				porVersao(w, m)
 				return escreverXML(w, 200, r.v)
 			}
 			if r.e != nil {
@@ -1186,6 +1261,7 @@ func demorado(w http.ResponseWriter, f func() (any, error)) error {
 			return nil
 		case <-t.C:
 			if !comecou {
+				porVersao(w, &reservada)
 				w.Header().Set("Content-Type", "application/xml")
 				w.WriteHeader(200)
 				io.WriteString(w, xml.Header)
@@ -1205,7 +1281,7 @@ type xmlCopia struct {
 }
 
 func (s *Servidor) copiar(w http.ResponseWriter, r *http.Request, balde, chave string, quem *Quem) error {
-	src, err := s.origemCopia(r, quem)
+	src, err := s.origemCopia(w, r, quem)
 	if err != nil {
 		return err
 	}
@@ -1225,13 +1301,19 @@ func (s *Servidor) copiar(w http.ResponseWriter, r *http.Request, balde, chave s
 		if err := recusarNaoSuportados(r); err != nil {
 			return err
 		}
-		if src.B == balde && src.K == chave {
+		// Com versionId, é o jeito de trazer uma versão antiga de volta.
+		if src.B == balde && src.K == chave && !strings.Contains(r.Header.Get("X-Amz-Copy-Source"), "?") {
 			return &Erro{"InvalidRequest", "Copiar um objeto sobre ele mesmo exige trocar os metadados (REPLACE).", 400}
 		}
 		m.Tipo, m.H = src.Tipo, src.H
 	}
 	m.Soma = src.Soma
-	return demorado(w, func() (any, error) {
+	if cond == nil {
+		if err := s.c.reservar(r.Context(), m); err != nil {
+			return err
+		}
+	}
+	return demorado(w, m, func() (any, error) {
 		ctx := context.WithoutCancel(r.Context())
 		l, err := s.c.abrir(ctx, src, 0, src.Tam)
 		if err != nil {
@@ -1302,7 +1384,7 @@ func (s *Servidor) enviarParte(w http.ResponseWriter, r *http.Request, balde, ch
 	}
 	m := &Meta{B: bPartes, K: chaveParte(id, n)}
 	if r.Header.Get("X-Amz-Copy-Source") != "" {
-		src, err := s.origemCopia(r, quem)
+		src, err := s.origemCopia(w, r, quem)
 		if err != nil {
 			return err
 		}
@@ -1316,7 +1398,7 @@ func (s *Servidor) enviarParte(w http.ResponseWriter, r *http.Request, balde, ch
 		if ate-de+1 > maxPut {
 			return eGrande
 		}
-		return demorado(w, func() (any, error) {
+		return demorado(w, m, func() (any, error) {
 			ctx := context.WithoutCancel(r.Context())
 			l, err := s.c.abrir(ctx, src, de, ate-de+1)
 			if err != nil {
@@ -1456,6 +1538,7 @@ func (s *Servidor) concluirEnvio(w http.ResponseWriter, r *http.Request, balde, 
 	if errors.Is(err, eSemEnvio) {
 		// O cliente pode estar repetindo um pedido que já deu certo.
 		if m, e := s.c.ler(r.Context(), balde, chave); e == nil && id != "" && m.Envio == id {
+			porVersao(w, m)
 			return escreverXML(w, 200, responder(m.ETag))
 		}
 	}
@@ -1500,7 +1583,12 @@ func (s *Servidor) concluirEnvio(w http.ResponseWriter, r *http.Request, balde, 
 	m := env.Meta
 	m.ETag = fmt.Sprintf("%x-%d", h.Sum(nil), len(ps))
 	m.Envio = id
-	return demorado(w, func() (any, error) {
+	if cond == nil {
+		if err := s.c.reservar(r.Context(), m); err != nil {
+			return err
+		}
+	}
+	return demorado(w, m, func() (any, error) {
 		ctx := context.WithoutCancel(r.Context())
 		j := &juntar{c: s.c, ctx: ctx, ps: ps}
 		var src io.Reader = j
