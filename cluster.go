@@ -627,8 +627,23 @@ func (c *Cluster) publicar(ctx context.Context, m *Meta, nos []*No, cond func(*M
 			return err
 		}
 	}
-	if err := c.espalhar(ctx, m, nos); err != nil || est == "" || c.unico() {
+	if err := c.espalhar(ctx, m, nos); err != nil || c.unico() {
 		return err
+	}
+	if est == "" {
+		if !m.Del || interno(m.B) {
+			return nil
+		}
+		// O versionamento pode ter sido ligado depois da leitura do balde. Quem já
+		// guardou versões daqui faria o objeto voltar: a exclusão vira marcador.
+		if est, err = c.estadoVersoesAgora(ctx, m.B); err != nil || est == "" {
+			return err
+		}
+		m.Del, m.Marca, m.V = false, true, proximaVersao(m)
+		m.numerar(est)
+		if err := c.espalhar(ctx, m, nos); err != nil {
+			return err
+		}
 	}
 	// Quem passou na frente pode ter sido apagado de vez no meio-tempo. Quem
 	// apagou não viu esta versão; então é aqui que ela vira a vigente.

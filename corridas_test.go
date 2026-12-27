@@ -585,3 +585,49 @@ func TestLigarComCacheVelho(t *testing.T) {
 	}
 	integro(t, nos)
 }
+
+// O servidor com cache velho já leu o objeto sem versão quando outro grava a
+// primeira versão, etiqueta ou copia o antigo para _versoes. O DELETE que
+// termina depois disso não pode ser desfeito pelo reparo.
+func TestExclusaoTerminaDepoisDeLigar(t *testing.T) {
+	ctx := context.Background()
+	for nome, meio := range map[string]func(t *testing.T, a *noTeste){
+		"grava":    func(t *testing.T, a *noTeste) { a.por(t, "k", "dois") },
+		"etiqueta": func(t *testing.T, a *noTeste) { a.poe(t, "k", "", "e", "1") },
+		"copia": func(t *testing.T, a *noTeste) {
+			m, err := a.c.registro(ctx, "bal", "k")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := a.c.espalhar(ctx, m.comoVersao(), a.c.donos("bal", "k")); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(nome, func(t *testing.T) {
+			nos := subirTeste(t, 3, 3)
+			a, b := nos[0], nos[1]
+			a.por(t, "k", "um")
+			b.baldes.ttl = time.Minute
+			if _, err := b.balde(ctx, "bal"); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.mudarBalde(ctx, "bal", func(x *Balde) { x.Versoes = versAtivo }, nil, 0); err != nil {
+				t.Fatal(err)
+			}
+			m := &Meta{B: "bal", K: "k", Del: true, Mod: time.Now().UnixMilli()}
+			if err := b.c.publicar(ctx, m, b.c.donos("bal", "k"), func(*Meta) error { meio(t, a); return nil }); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				for _, n := range nos {
+					espera(t, n.le("k", ""), "NoSuchKey")
+					espera(t, n.le("k", vidNulo), "um")
+				}
+				concorda(t, nos, "k")
+				repararTodos(t, nos)
+			}
+			integro(t, nos)
+		})
+	}
+}
