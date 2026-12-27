@@ -552,3 +552,36 @@ func TestCacheDoBaldeContaALeitura(t *testing.T) {
 		t.Fatal("o cache não guardou nada")
 	}
 }
+
+// Enquanto o versionamento é ligado, um servidor já grava versões e outro ainda
+// se lembra do balde sem ele.
+func TestLigarComCacheVelho(t *testing.T) {
+	ctx := context.Background()
+	nos := subirTeste(t, 3, 3)
+	a, b := nos[0], nos[1]
+	a.por(t, "apaga", "um")
+	a.por(t, "grava", "um")
+	b.baldes.ttl = time.Minute
+	if _, err := b.balde(ctx, "bal"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.mudarBalde(ctx, "bal", func(b *Balde) { b.Versoes = versAtivo }, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	v1, v2 := a.por(t, "apaga", "dois"), a.por(t, "grava", "dois")
+	b.apagar(t, "apaga", "")
+	b.por(t, "grava", "tres")
+	for range 2 {
+		for _, n := range nos {
+			espera(t, n.le("apaga", ""), "NoSuchKey")
+			espera(t, n.le("apaga", v1), "dois")
+			espera(t, n.le("apaga", vidNulo), "um")
+			espera(t, n.le("grava", ""), "tres")
+			espera(t, n.le("grava", v2), "dois")
+		}
+		concorda(t, nos, "apaga")
+		concorda(t, nos, "grava")
+		repararTodos(t, nos)
+	}
+	integro(t, nos)
+}

@@ -46,7 +46,8 @@ type Cluster struct {
 	corrompidos atomic.Int64
 	ultReparo   atomic.Int64
 	// versiona diz o estado do versionamento de um balde ("" = nunca ligado).
-	versiona func(ctx context.Context, balde string) (string, error)
+	// Sem "agora", a resposta pode ter alguns segundos.
+	versiona func(ctx context.Context, balde string, agora bool) (string, error)
 }
 
 var errQuorum = errors.New("servidores insuficientes no ar para garantir a operação")
@@ -539,6 +540,16 @@ func (c *Cluster) publicar(ctx context.Context, m *Meta, nos []*No, cond func(*M
 	ant, err := c.registro(ctx, m.B, m.K)
 	if err != nil {
 		return err
+	}
+	if est == "" && ant != nil && ant.Vid != "" {
+		// Outro servidor já grava versões aqui: o que este lembra do balde
+		// ficou velho. Uma exclusão sem marcador seria desfeita pelo reparo.
+		if est, err = c.estadoVersoesAgora(ctx, m.B); err != nil {
+			return err
+		}
+		if est == "" { // a mudança do balde ainda está a caminho da maioria
+			est = versAtivo
+		}
 	}
 	if cond != nil {
 		vig := ant

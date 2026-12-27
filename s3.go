@@ -80,10 +80,10 @@ func novoServidor(cfg *Config, c *Cluster) *Servidor {
 	s.chaves.ttl = 5 * time.Second
 	s.baldes.ttl = 5 * time.Second
 	s.saude.ttl = 2 * time.Second
-	c.versiona = func(ctx context.Context, balde string) (string, error) {
+	c.versiona = func(ctx context.Context, balde string, agora bool) (string, error) {
 		ler := s.balde
-		if c.unico() {
-			ler = s.lerBalde // consulta local e barata: a mudança vale na hora
+		if agora || c.unico() {
+			ler = s.lerBalde // com um servidor, a consulta é local e barata
 		}
 		b, err := ler(ctx, balde)
 		if err != nil {

@@ -151,7 +151,15 @@ func (c *Cluster) estadoVersoes(ctx context.Context, balde string) (string, erro
 	if c.versiona == nil || interno(balde) {
 		return "", nil
 	}
-	return c.versiona(ctx, balde)
+	return c.versiona(ctx, balde, false)
+}
+
+// estadoVersoesAgora não usa o que este servidor lembra do balde.
+func (c *Cluster) estadoVersoesAgora(ctx context.Context, balde string) (string, error) {
+	if c.versiona == nil || interno(balde) {
+		return "", nil
+	}
+	return c.versiona(ctx, balde, true)
 }
 
 // lerVersao devolve uma versão, que pode ser um marcador, ou errNaoExiste.
