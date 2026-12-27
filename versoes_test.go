@@ -59,6 +59,7 @@ func subirTeste(t *testing.T, n, copias int) []*noTeste {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { s.c.arm.db.Close() })
+		s.c.distribuido.Store(true) // começaram todos juntos, vazios
 		nos[i].Servidor = s
 	}
 	if err := nos[0].criarBaldeNome(context.Background(), "bal"); err != nil {

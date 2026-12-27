@@ -260,7 +260,8 @@ func (a *Armazem) aplicar(tx *bolt.Tx, m *Meta) (mexidos []*Meta, recusado bool,
 }
 
 // respPromessa diz se o servidor aceitou a rodada V. Se não, V é a que ele já
-// prometeu ou gravou, para a próxima tentativa passar dela.
+// prometeu ou gravou, para a próxima tentativa passar dela. M é o que ele tem,
+// mesmo quando recusa a promessa.
 type respPromessa struct {
 	OK bool   `json:"ok"`
 	V  string `json:"v"`
@@ -282,7 +283,7 @@ func (a *Armazem) prometer(b, k, v string) (r respPromessa, err error) {
 			maior = max(maior, m.V)
 		}
 		if v <= maior {
-			r = respPromessa{V: maior}
+			r = respPromessa{V: maior, M: m}
 			return nil
 		}
 		r = respPromessa{OK: true, V: v, M: m}

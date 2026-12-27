@@ -42,6 +42,10 @@ type Cluster struct {
 	http    *http.Client
 	travas  [256]sync.Mutex
 	reparo  chan struct{}
+	// veja distribuicao.go
+	distribuido atomic.Bool
+	distID      string
+	viu         atomic.Pointer[map[string]string]
 	// sinais para a tela de estado
 	corrompidos atomic.Int64
 	ultReparo   atomic.Int64
@@ -413,6 +417,8 @@ func (c *Cluster) manipuladorInterno() http.Handler {
 				x, err = c.arm.aceitar(m)
 			}
 			responder(x, err)
+		case r.URL.Path == "/i/distribuicao":
+			responder(c.distribuicaoLocal(), nil)
 		case r.URL.Path == "/i/estado":
 			responder(c.estadoLocal(), nil)
 		default:
@@ -464,14 +470,20 @@ func (c *Cluster) registro(ctx context.Context, b, k string) (*Meta, error) {
 		}
 		return melhor, ok
 	}
-	m, ok := consultar(ordem[:c.copias], c.leitura())
+	certo := c.distribuido.Load()
+	precisa := c.leitura()
+	if !certo {
+		precisa = c.copias
+	}
+	m, ok := consultar(ordem[:c.copias], precisa)
 	if ok < c.leitura() {
 		return nil, errQuorum
 	}
 	// Logo após incluir um servidor, o item pode ainda estar só no dono antigo.
-	if m == nil && len(ordem) > c.copias {
+	if (m == nil || !certo) && len(ordem) > c.copias {
 		resto := ordem[c.copias:]
-		m, _ = consultar(resto, len(resto))
+		x, _ := consultar(resto, len(resto))
+		m = maisNovo(m, x)
 	}
 	return m, nil
 }
@@ -641,6 +653,9 @@ type pedidoPromessa struct {
 // maiorias sempre têm um servidor em comum, que recusa quem perdeu a vez.
 //
 // Todas as mudanças do registro precisam passar por aqui.
+//
+// Enquanto os registros não chegam aos donos certos (veja distribuicao.go), uma
+// maioria deles não basta: é preciso ler o que cada servidor tem.
 func (c *Cluster) mudarRegistro(ctx context.Context, b, k string, f func(vig *Meta) (*Meta, error)) error {
 	ctx = context.WithoutCancel(ctx)
 	mudar := func(ant *Meta, v string) (*Meta, error) {
@@ -670,17 +685,23 @@ func (c *Cluster) mudarRegistro(ctx context.Context, b, k string, f func(vig *Me
 	}
 	ordem := c.ordem(b, k)
 	donos := ordem[:c.copias]
+	certo := c.distribuido.Load()
+	if !certo && !c.mesmaLista(ctx) {
+		return errQuorum
+	}
 	maior := ""
+	var mudos []*No // donos que não responderam à última rodada
 	// rodada consulta os donos e diz quantos aceitaram.
 	rodada := func(caminho string, envia any, local func() (respPromessa, error)) (ant *Meta, ok int, err error) {
 		type res struct {
+			n   *No
 			r   respPromessa
 			err error
 		}
 		ch := make(chan res, len(donos))
 		for _, n := range donos {
 			go func() {
-				var x res
+				x := res{n: n}
 				if n.local {
 					x.r, x.err = local()
 				} else {
@@ -690,6 +711,7 @@ func (c *Cluster) mudarRegistro(ctx context.Context, b, k string, f func(vig *Me
 			}()
 		}
 		responderam, velhos := 0, 0
+		mudos = nil
 		for range donos {
 			x := <-ch
 			var re *erroRemoto
@@ -697,13 +719,17 @@ func (c *Cluster) mudarRegistro(ctx context.Context, b, k string, f func(vig *Me
 				velhos++
 			}
 			if x.err != nil {
+				mudos = append(mudos, x.n)
 				continue
 			}
 			responderam++
 			maior = max(maior, x.r.V)
+			// Vale também o que tem quem recusou: ele pode ser o único a ter o
+			// registro. Se a gravação dele não chegou à maioria, partir dela é tão
+			// certo quanto se ela tivesse chegado a quem prometeu.
+			ant = maisNovo(ant, x.r.M)
 			if x.r.OK {
 				ok++
-				ant = maisNovo(ant, x.r.M)
 			}
 		}
 		if ok < len(donos) {
@@ -731,9 +757,15 @@ func (c *Cluster) mudarRegistro(ctx context.Context, b, k string, f func(vig *Me
 			continue
 		}
 		// Logo após mudar a lista de servidores, o mais novo pode estar em um dono antigo.
-		for _, n := range ordem[c.copias:] {
+		outros := ordem[c.copias:]
+		if !certo {
+			outros = append(mudos, outros...)
+		}
+		for _, n := range outros {
 			if m, err := c.noMeta(ctx, n, b, k); err == nil {
 				ant = maisNovo(ant, m)
+			} else if !certo {
+				return errQuorum // só ele pode saber que o registro existe
 			}
 		}
 		if ant != nil && ant.V >= v {
@@ -1121,8 +1153,9 @@ func (c *Cluster) listarPag(ctx context.Context, b, prefixo, desde string, pag i
 			}
 		}
 		// Todo item está em ao menos "escrita" servidores: até escrita-1
-		// ausentes, a lista ainda é completa.
-		if falhas >= c.escrita() {
+		// ausentes, a lista ainda é completa. Antes de tudo chegar aos donos, um
+		// item pode estar em um só (veja distribuicao.go).
+		if falhas >= c.escrita() || falhas > 0 && !c.distribuido.Load() {
 			return errQuorum
 		}
 		ks := make([]string, 0, len(junto))
@@ -1286,6 +1319,7 @@ func (c *Cluster) entregar(ctx context.Context, n *No, m *Meta) error {
 // reparar compara as cópias locais com os outros donos e envia o que falta.
 // Também muda arquivos de lugar quando a lista de servidores muda.
 func (c *Cluster) reparar(ctx context.Context) (enviados int, completo bool) {
+	inicio := c.distribuicoes(ctx)
 	completo = true
 	conf := &conferente{c: c, ctx: ctx}
 	err := c.arm.percorrer(500, func(ms []*Meta) error {
@@ -1341,7 +1375,8 @@ func (c *Cluster) reparar(ctx context.Context) (enviados int, completo bool) {
 				}
 				enviados++
 			}
-			if todos && (!souDono || velha) {
+			// Com outra lista de servidores em algum deles, o dono pode ainda ser este.
+			if todos && (velha || !souDono && inicio != nil) {
 				c.arm.descartar(m.B, m.K, m.V)
 			}
 		}
@@ -1356,6 +1391,7 @@ func (c *Cluster) reparar(ctx context.Context) (enviados int, completo bool) {
 	}
 	if completo = completo && !conf.falhou; completo {
 		c.ultReparo.Store(time.Now().UnixMilli())
+		c.terminarVolta(ctx, inicio)
 	}
 	return
 }
@@ -1470,6 +1506,7 @@ func (c *Cluster) rotinas(ctx context.Context, reparoCada time.Duration) {
 	if c.unico() {
 		return
 	}
+	go c.esperarDistribuicao(ctx, min(reparoCada, 20*time.Second))
 	go func() {
 		espera := min(reparoCada, 20*time.Second)
 		for {
