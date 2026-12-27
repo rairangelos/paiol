@@ -1170,8 +1170,11 @@ func (c *Cluster) listar(ctx context.Context, b, prefixo, desde string, f func(*
 	return c.listarPag(ctx, b, prefixo, desde, 1000, f)
 }
 
-// listarPag começa com páginas de "pag" itens e cresce se precisar de mais.
+// listarPag começa com páginas de "pag" itens e cresce se precisar de mais. As
+// partes de um envio vão até o fim mesmo quando podem faltar itens: quem conclui
+// sabe quais procura. O erro sai do mesmo jeito.
 func (c *Cluster) listarPag(ctx context.Context, b, prefixo, desde string, pag int, f func(*Meta) (string, bool)) error {
+	var falta error
 	for ; ; pag = min(pag*4, 1000) {
 		rs := make([]respLista, len(c.nos))
 		es := make([]error, len(c.nos))
@@ -1207,7 +1210,9 @@ func (c *Cluster) listarPag(ctx context.Context, b, prefixo, desde string, pag i
 			return errQuorum
 		}
 		if falhas > 0 && !c.distribuido.Load() {
-			return errMudanca
+			if falta = errMudanca; b != bPartes {
+				return falta
+			}
 		}
 		ks := make([]string, 0, len(junto))
 		for k := range junto {
@@ -1223,14 +1228,14 @@ func (c *Cluster) listarPag(ctx context.Context, b, prefixo, desde string, pag i
 			}
 			pula, parar := f(junto[k])
 			if parar {
-				return nil
+				return falta
 			}
 			if pula != "" {
 				desde = pula
 			}
 		}
 		if fim {
-			return nil
+			return falta
 		}
 		desde = max(desde, prox)
 	}

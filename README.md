@@ -206,7 +206,7 @@ Com 3 ou mais servidores, cada arquivo fica em 3 deles. Um pode cair sem parar l
 
 **De um servidor para cluster:** o servidor original mantém a pasta de dados e as mesmas chaves; os novos começam vazios. Mantenha o original no ar até `paiol estado` mostrar `Mudança de servidores: terminada`: até lá, só ele tem os arquivos antigos.
 
-**Enquanto a mudança não termina:** depois de criar o cluster, acrescentar, retirar ou esvaziar um servidor, `paiol estado` mostra `Mudança de servidores: em andamento`. Com todos no ar, tudo funciona. Se um cair, ler e gravar arquivos continua funcionando, mas respondem erro 503, em vez de uma resposta incompleta ou errada: listar; criar, remover ou configurar um balde; e o que depende de saber que um arquivo não existe, como baixar um que só o servidor fora do ar pode ter, gravar com `If-None-Match` ou apagar uma versão. Traga o servidor de volta. Tire-o da lista só se ele não for voltar: o que só ele tinha se perde.
+**Enquanto a mudança não termina:** depois de criar o cluster, acrescentar, retirar ou esvaziar um servidor, `paiol estado` mostra `Mudança de servidores: em andamento`. Com todos no ar, tudo funciona. Se um cair, ler e gravar arquivos continua funcionando, mas respondem erro 503, em vez de uma resposta incompleta ou errada: listar; criar, remover ou configurar um balde; e o que depende de saber que um arquivo não existe, como baixar um que só o servidor fora do ar pode ter ou apagar uma versão. Traga o servidor de volta. Tire-o da lista só se ele não for voltar: o que só ele tinha se perde.
 
 **Retirar um servidor:** com todos no ar (se algum esteve fora há pouco, espere 10 minutos, para ele receber o que perdeu), tire o endereço da lista nos que ficam e reinicie-os. Retire um por vez e espere `Mudança de servidores: terminada` em `paiol estado` antes do próximo.
 
@@ -272,7 +272,7 @@ sudo docker compose logs --tail 50 paiol
 | O cliente procura `balde.arquivos.exemplo.com.br` | ligue o modo "path style" no cliente, como nos exemplos de [Usar](#usar) |
 | `InsufficientStorage` | disco cheio; o Paiol reserva 1 GB (`PAIOL_MIN_LIVRE_MB`) |
 | `ServiceUnavailable` | em cluster, há servidores demais fora do ar, ou um só fora antes de a mudança de servidores terminar: `paiol estado` |
-| `arquivos sem nenhuma cópia boa`, em `paiol estado` | o conteúdo se estragou em todos os servidores que o tinham. Os registros do servidor dessa linha dizem o balde e o nome (`arquivo sem nenhuma cópia boa`). Envie o arquivo de novo ou apague-o; o resto não é afetado. Não retire esse servidor antes |
+| `arquivos sem nenhuma cópia boa`, em `paiol estado` | o conteúdo se estragou em todos os servidores que o tinham. Os registros do servidor dessa linha dizem o balde e o nome (`arquivo sem nenhuma cópia boa`). Envie o arquivo de novo ou apague-o; o resto não é afetado. Não retire esse servidor antes. Depois de uma mudança de servidores, baixá-lo pode responder que ele não existe |
 | "PAIOL_CHAVE_MESTRA diferente" | o `.env` não é o original; restaure a sua cópia |
 | "O HD está montado?" | monte o HD do Porão e rode `sudo docker compose up -d` |
 | HTTPS não funciona | confira se o domínio aponta para o servidor, as portas 80 e 443 e `sudo docker compose logs caddy` |

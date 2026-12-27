@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -851,11 +852,16 @@ func TestRepetirExclusaoQueFalhou(t *testing.T) {
 // envelhecer faz as exclusões deste servidor parecerem de dias atrás.
 func (n *noTeste) envelhecer(t *testing.T, dias int) {
 	t.Helper()
+	n.envelhecerSe(t, dias, func(m *Meta) bool { return m.Del })
+}
+
+func (n *noTeste) envelhecerSe(t *testing.T, dias int, qual func(*Meta) bool) {
+	t.Helper()
 	var ms []*Meta
 	err := n.c.arm.percorrer(500, func(x []*Meta) error { ms = append(ms, x...); return nil })
 	err = errors.Join(err, n.c.arm.db.Update(func(tx *bolt.Tx) error {
 		for _, m := range ms {
-			if m.Del {
+			if qual(m) {
 				m.Mod -= int64(dias) * 24 * time.Hour.Milliseconds()
 				v, err := json.Marshal(m)
 				if err = errors.Join(err, tx.Bucket(bktMeta).Put(chaveIdx(m.B, m.K), v)); err != nil {
@@ -1016,5 +1022,132 @@ func TestSemCopiaBoaNaoSeguraAMudanca(t *testing.T) {
 		if m, err := n.c.arm.meta("bal", "sumiu"); err != nil || m.vivo() {
 			t.Error("não foi apagado:", m, err)
 		}
+	}
+}
+
+func (n *noTeste) iniciar(t *testing.T, k string) string {
+	t.Helper()
+	w := httptest.NewRecorder()
+	if err := n.iniciarEnvio(w, httptest.NewRequest("POST", "/bal/"+k+"?uploads", nil), "bal", k); err != nil {
+		t.Fatal(err)
+	}
+	var x struct{ UploadId string }
+	if err := xml.Unmarshal(w.Body.Bytes(), &x); err != nil {
+		t.Fatal(err)
+	}
+	return x.UploadId
+}
+
+func (n *noTeste) parte(t *testing.T, k, id string, num int, corpo string) string {
+	t.Helper()
+	w, r := httptest.NewRecorder(), httptest.NewRequest("PUT", fmt.Sprintf("/bal/%s?uploadId=%s&partNumber=%d", k, id, num), strings.NewReader(corpo))
+	if err := n.enviarParte(w, r, "bal", k, &Quem{}, &ctxAssin{}); err != nil {
+		t.Fatal(err)
+	}
+	return w.Header().Get("ETag")
+}
+
+// concluir recebe os ETags das partes 1, 2... O vazio pula a parte.
+func (n *noTeste) concluir(k, id string, etags ...string) error {
+	corpo := "<CompleteMultipartUpload>"
+	for i, e := range etags {
+		if e != "" {
+			corpo += fmt.Sprintf("<Part><PartNumber>%d</PartNumber><ETag>%s</ETag></Part>", i+1, e)
+		}
+	}
+	r := httptest.NewRequest("POST", "/bal/"+k+"?uploadId="+id, strings.NewReader(corpo+"</CompleteMultipartUpload>"))
+	return n.concluirEnvio(httptest.NewRecorder(), r, "bal", k, &ctxAssin{})
+}
+
+// Antes de a mudança terminar, um servidor fora não impede de enviar em partes,
+// e só vale a parte que o cliente citou.
+func TestPartesComUmForaNaMudanca(t *testing.T) {
+	ctx := context.Background()
+	for fora := range 3 {
+		nos := novoGrupo(t, 3).ligar(3, 0, 1, 2)
+		if err := nos[0].criarBaldeNome(ctx, "bal"); err != nil {
+			t.Fatal(err)
+		}
+		a, b := nos[(fora+1)%3], nos[(fora+2)%3]
+		id := nos[fora].iniciar(t, "k")
+		grande := strings.Repeat("a", minParte)
+		velha := nos[fora].parte(t, "k", id, 1, strings.Repeat("v", minParte))
+		sobra := nos[fora].iniciar(t, "sobra")
+		nos[fora].parte(t, "sobra", sobra, 1, "x")
+
+		if err := nos[fora].c.arm.confirmar(&Meta{B: bPartes, K: chaveParte(id, 9), V: proximaVersao(nil), Mod: time.Now().UnixMilli()}); err != nil {
+			t.Fatal(err)
+		}
+
+		nos[fora].fora.Store(true)
+		um, dois := a.parte(t, "k", id, 1, grande), b.parte(t, "k", id, 2, "fim")
+		a.parte(t, "k", id, 3, "não citada")
+		if err := b.concluir("k", id, velha, dois); err != eParte {
+			t.Error("aceitou a parte trocada por outra:", err)
+		}
+		if err := b.concluir("k", id, um, "", "", "", "", "", "", "", um); !errors.Is(err, errMudanca) {
+			t.Error("não disse que a parte pode estar em quem não responde:", err)
+		}
+		if err := b.concluir("k", id, um, dois); err != nil {
+			t.Fatalf("com o servidor %d fora: %v", fora, err)
+		}
+		if err := a.concluir("k", id, um, dois); err != nil {
+			t.Error("repetir o que já deu certo:", err)
+		}
+		w := httptest.NewRecorder()
+		if err := a.cancelarEnvio(w, httptest.NewRequest("DELETE", "/bal/sobra?uploadId="+sobra, nil), "bal", "sobra"); err != nil {
+			t.Error("cancelar:", err)
+		}
+
+		nos[fora].fora.Store(false)
+		assentar(t, nos)
+		sobras := func() (r []string) {
+			if err := a.c.listar(ctx, bPartes, "", "", func(m *Meta) (string, bool) { r = append(r, m.K); return "", false }); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		if s := sobras(); !slices.Equal(s, []string{chaveParte(id, 9)}) {
+			t.Error("só a parte que ninguém mais tinha devia sobrar:", s)
+		}
+		if err := b.concluir("k", id, um, dois); err != nil {
+			t.Error("repetir depois da mudança:", err)
+		}
+		// Passados 8 dias, a limpeza leva o que sobrou.
+		for _, n := range nos {
+			n.envelhecerSe(t, 9, func(m *Meta) bool { return m.B == bPartes })
+		}
+		for _, n := range nos {
+			n.c.limparEnvios(ctx)
+		}
+		if s := sobras(); len(s) > 0 {
+			t.Error("a limpeza deixou partes:", s)
+		}
+		for _, n := range nos {
+			espera(t, n.le("k", ""), grande+"fim")
+		}
+		integro(t, nos)
+	}
+}
+
+// Este servidor lembra do balde sem versionamento, e o único que tem o objeto
+// não responde: a gravação e a exclusão valem pelo que o balde é agora.
+func TestBaldeLembradoDuranteAMudanca(t *testing.T) {
+	for _, apaga := range []bool{false, true} {
+		_, nos := crescer(t, nil)
+		nos[1].baldes.por("bal", &Balde{})
+		nos[0].fora.Store(true)
+		if apaga {
+			nos[1].apagar(t, "k", "")
+		} else {
+			nos[1].por(t, "k", "novo")
+		}
+		nos[0].fora.Store(false)
+		assentar(t, nos)
+		for _, n := range nos {
+			espera(t, n.le("k", vidNulo), "antigo")
+			espera(t, n.versoesDe(t, "k"), "2") // com a gravação ou o marcador
+		}
+		integro(t, nos)
 	}
 }

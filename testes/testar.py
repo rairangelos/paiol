@@ -86,6 +86,14 @@ def assentar(n):
     raise SystemExit("a mudança de servidores não terminou: " + cli("estado", n=n))
 
 
+def todos_no_ar(n):
+    """Espera o servidor 0 falar com todos: quem voltou ainda é dado por fora por alguns segundos."""
+    for _ in range(60):
+        if cli("estado", n=n).split().count("sim") == n: return
+        time.sleep(0.5)
+    raise SystemExit("há servidores fora do ar: " + cli("estado", n=n))
+
+
 def blobs(i, n):
     return [os.path.join(d, f) for d, _, fs in os.walk(f"{TMP}/c{n}/{i}/blobs") for f in fs]
 
@@ -359,6 +367,10 @@ def cedo(cs, n):
     for i in (0, 2, 3):
         cs[i].put_object(Bucket="nuvem", Key="cedo", Body=b"%d" % i)
         certo(cs[2 if i == 0 else 0].get_object(Bucket="nuvem", Key="cedo")["Body"].read() == b"%d" % i, f"mudança de servidores, um fora: grava e lê ({i})")
+        u = cs[i].create_multipart_upload(Bucket="nuvem", Key="cedo")["UploadId"]
+        p = [{"PartNumber": 1, "ETag": cs[i].upload_part(Bucket="nuvem", Key="cedo", UploadId=u, PartNumber=1, Body=b"partes %d" % i)["ETag"]}]
+        cs[i].complete_multipart_upload(Bucket="nuvem", Key="cedo", UploadId=u, MultipartUpload={"Parts": p})
+        certo(cs[2 if i == 0 else 0].get_object(Bucket="nuvem", Key="cedo")["Body"].read() == b"partes %d" % i, f"mudança de servidores, um fora: envio em partes ({i})")
         try: cs[i].list_objects_v2(Bucket="nuvem"); e = "listou"
         except ClientError as x: e = x.response["Error"]["Code"] + x.response["Error"]["Message"]
         certo("ServiceUnavailable" in e and "ainda não terminou" in e, f"mudança de servidores, um fora: listar diz o motivo ({i})")
@@ -402,6 +414,7 @@ def cluster():
     certo(sum(len(blobs(i, n)) for i in range(n)) == 3 * len(dados), "servidor voltou: cópias que faltavam foram refeitas")
     certo(todos(cs[1]) and [c["Key"] for c in cs[1].list_objects_v2(Bucket="nuvem")["Contents"]] == sorted(dados), "apagados não ressuscitam")
 
+    todos_no_ar(n)
     for f in blobs(0, n):
         with open(f, "r+b") as a: a.seek(os.path.getsize(f) // 2); a.write(b"\xde\xad\xbe\xef")
     certo(todos(cs[0]), "disco inteiro corrompido em um servidor: outro assume no meio da leitura")
