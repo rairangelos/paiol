@@ -59,6 +59,10 @@ type Cluster struct {
 	// pode ter alguns segundos.
 	regraTrava func(ctx context.Context, balde string) (*RegraTrava, error)
 	relogio    cache[[2]time.Time] // veja horaSegura
+	// segura impede que saia o balde que acabou de receber um objeto, ou diz que
+	// ele já saiu. Só em cluster; com um servidor, basta a trava saida.
+	segura func(ctx context.Context, balde string) error
+	saida  sync.RWMutex // remover um balde espera as gravações em curso
 }
 
 var errQuorum = errors.New("servidores insuficientes no ar para garantir a operação")
@@ -563,6 +567,10 @@ func (c *Cluster) trava(b, k string) *sync.Mutex {
 // cada gravação vira uma versão e a exclusão vira um marcador.
 func (c *Cluster) publicar(ctx context.Context, m *Meta, nos []*No, cond func(*Meta) error) error {
 	ctx = context.WithoutCancel(ctx) // cliente que desiste não deixa gravação pela metade
+	if c.unico() && !interno(m.B) {
+		c.saida.RLock()
+		defer c.saida.RUnlock()
+	}
 	est, err := c.estadoVersoes(ctx, m.B)
 	if err != nil {
 		return err
@@ -646,6 +654,13 @@ func (c *Cluster) publicar(ctx context.Context, m *Meta, nos []*No, cond func(*M
 	}
 	if err := c.espalhar(ctx, m, nos); err != nil || c.unico() {
 		return err
+	}
+	// Só com o objeto já na maioria: ou quem remove o balde o encontra na lista,
+	// ou a marca da remoção é vista aqui.
+	if c.segura != nil && !interno(m.B) && !m.Del && !m.Marca {
+		if err := c.segura(ctx, m.B); err != nil {
+			return err
+		}
 	}
 	if est == "" {
 		if !m.Del || interno(m.B) {

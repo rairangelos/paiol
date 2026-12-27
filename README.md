@@ -191,7 +191,7 @@ Bom saber:
 
 ## Trava: impedir que um arquivo seja apagado
 
-Opcional, por balde. Um arquivo travado não pode ser apagado de vez nem trocado até o prazo vencer, mesmo por quem tem chave de escrita. Serve para notas fiscais, contratos e backups. É a trava de objetos do S3 (Object Lock). Ligue com a chave de administrador; o [versionamento](#versões-desfazer-uma-troca-ou-exclusão) precisa estar ligado antes:
+Opcional, por balde. Um arquivo com prazo não pode ser apagado de vez nem trocado até o prazo vencer, mesmo por quem tem chave de escrita. Serve para notas fiscais, contratos e backups. É a trava de objetos do S3 (Object Lock). Ligue com a chave de administrador; o [versionamento](#versões-desfazer-uma-troca-ou-exclusão) precisa estar ligado antes:
 
 ```sh
 s3api put-object-lock-configuration --bucket fotos --object-lock-configuration ObjectLockEnabled=Enabled
@@ -205,11 +205,13 @@ São três tipos:
 | `COMPLIANCE` (com prazo) | **ninguém, nem o administrador** |
 | guarda legal (sem prazo) | qualquer chave de escrita, desligando-a |
 
+A guarda legal evita enganos, mas **não protege contra uma chave de escrita roubada**: quem a tiver pode desligar a guarda e apagar. Contra isso, use `GOVERNANCE` ou `COMPLIANCE`.
+
 > **`COMPLIANCE` não tem volta.** Um prazo de 10 anos posto por engano ocupa o disco por 10 anos: só dá para aumentar. Teste antes com `GOVERNANCE` e prazos curtos.
 
 | Para | Comando |
 |---|---|
-| travar tudo o que chegar, por 30 dias | `s3api put-object-lock-configuration --bucket fotos --object-lock-configuration 'ObjectLockEnabled=Enabled,Rule={DefaultRetention={Mode=GOVERNANCE,Days=30}}'` |
+| travar por 30 dias tudo o que chegar sem prazo próprio | `s3api put-object-lock-configuration --bucket fotos --object-lock-configuration 'ObjectLockEnabled=Enabled,Rule={DefaultRetention={Mode=GOVERNANCE,Days=30}}'` |
 | travar um arquivo, ou aumentar o prazo | `s3api put-object-retention --bucket fotos --key gato.jpg --retention 'Mode=GOVERNANCE,RetainUntilDate=2030-12-31T00:00:00Z'` |
 | ver o prazo | `s3api get-object-retention --bucket fotos --key gato.jpg` |
 | ligar a guarda legal | `s3api put-object-legal-hold --bucket fotos --key gato.jpg --legal-hold Status=ON` (`OFF` desliga) |
@@ -220,9 +222,11 @@ Bom saber:
 - **A trava vale dentro do Paiol.** Quem tem acesso ao servidor ou ao disco ainda pode apagar os arquivos por fora. Mantenha o [backup](#backup).
 - A trava vale para cada versão. Apagar sem dizer a versão continua funcionando: só esconde o arquivo, e a versão travada fica guardada.
 - Depois de ligada, a trava do balde não desliga, e o versionamento não pode mais ser suspenso. O prazo padrão pode ser trocado ou retirado, e só afeta o que chegar depois.
+- O prazo padrão não é um mínimo: quem envia pode escolher outro, até menor. O máximo é 100 anos.
 - O que já estava no balde não é travado sozinho, e uma cópia não herda a trava da origem.
 - Uma chave de `escrita` pode travar arquivos, aumentar prazos e ligar ou desligar a guarda legal. Com chave roubada, isso serve para encher o disco com arquivos que não saem: cuide dela.
 - Um balde com versões travadas não pode ser removido.
+- Se apagar antes da hora responder erro 503, repita o comando: o arquivo pode continuar legível, mas já sem a proteção da trava.
 - **O prazo segue o relógio do servidor.** Mantenha o NTP ligado: com um servidor só, quem adianta o relógio vence a trava. Em cluster, vale o relógio mais atrasado entre os servidores no ar.
 - Ao enviar um arquivo já com trava, o cliente precisa mandar `Content-MD5` ou `x-amz-checksum-*`. A AWS CLI e o boto3 atuais já fazem isso.
 - Em cluster, ligar exige todos os servidores no ar e atualizados, e leva alguns segundos. Travar um arquivo de antes do versionamento (versão `null`) exige no ar todos os servidores que o guardam.
@@ -278,6 +282,8 @@ Com 3 ou mais servidores, cada arquivo fica em 3 deles. Um pode cair sem parar l
 | 2 | 2 | lê com 1 fora, mas não grava | 50% |
 | 3 | 3 | 1 | 33% |
 | 6 | 3 | 1 com garantia | 33% |
+
+Remover um balde em cluster leva uns 6 segundos: o Paiol espera para ter certeza de que nenhum arquivo está chegando nele.
 
 Um servidor fora do ar por 9 dias ou mais se recusa a voltar com os dados antigos, para não ressuscitar arquivos apagados. Esvazie a pasta de dados dele e inicie de novo.
 

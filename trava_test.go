@@ -195,6 +195,12 @@ func TestTravaDoPedido(t *testing.T) {
 		{pedidoEtiq("", M, modoGov, D, "2001-01-01T00:00:00Z"), "InvalidArgument", Trava{}},
 		{pedidoEtiq("", M, modoGov, D, "amanhã"), "InvalidArgument", Trava{}},
 		{pedidoEtiq("", G, "on"), "InvalidArgument", Trava{}},
+		{pedidoEtiq("", G, ""), "InvalidArgument", Trava{}},
+		{pedidoEtiq("?x-amz-object-lock-mode="), "InvalidArgument", Trava{}},
+		{pedidoEtiq("", "X-Amz-Object-Lock-Modo", modoGov), "NotImplemented", Trava{}},
+		{pedidoEtiq("?X-Amz-Object-Lock-Retain-Until=" + F), "NotImplemented", Trava{}},
+		{pedidoEtiq("", M, modoGov, D, "9999-12-31T23:59:59-23:59"), "InvalidArgument", Trava{}},
+		{pedidoEtiq("", M, modoGov, D, time.Now().AddDate(100, 0, 1).UTC().Format(time.RFC3339)), "InvalidArgument", Trava{}},
 	} {
 		m := &Meta{}
 		err := lerCabecalhos(c.r, m)
@@ -822,6 +828,391 @@ func TestBaldeRecriadoSemTrava(t *testing.T) {
 		}
 		integro(t, nos)
 	})
+}
+
+// Quem nasceu travada sai com o bypass, e o reparo não a traz de volta.
+func TestNascidaTravadaSai(t *testing.T) {
+	emAmbos(t, func(t *testing.T, nos []*noTeste) {
+		travarBalde(t, nos, RegraTrava{Modo: modoGov, Dias: 1})
+		v := nos[0].por(t, "k", "um")
+		espera(t, nos[0].exclui("k", v, false), "AccessDenied")
+		espera(t, nos[0].exclui("k", v, true), "")
+		repararTodos(t, nos)
+		espera(t, nos[0].le("k", v), "NoSuchVersion")
+	})
+}
+
+// A trava chega com a exclusão já autorizada, antes de a lápide ser gravada.
+func TestTravaAntesDaLapide(t *testing.T) {
+	ctx := context.Background()
+	for range 20 {
+		nos := subirTeste(t, 3, 3)
+		travarBalde(t, nos, RegraTrava{})
+		v := nos[0].por(t, "k", "um")
+		nos[0].por(t, "k", "dois")
+		var uma sync.Once
+		var travou error
+		f := func(_ http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path == "/i/confirmar" {
+				uma.Do(func() {
+					travou = nos[2].c.mudarTrava(ctx, "bal", "k", v, reterAte(modoConf, daqui(time.Hour), false))
+				})
+			}
+			return false
+		}
+		nos[0].filtro.Store(&f)
+		nos[2].filtro.Store(&f)
+		_, err := nos[1].c.excluirVersaoFurando(ctx, "bal", "k", v, true, nil)
+		nos[0].filtro.Store(nil)
+		nos[2].filtro.Store(nil)
+		repararTodos(t, nos)
+		if travou == nil && (err == nil || nos[0].le("k", v) != "um") {
+			t.Fatal("trava confirmada, e a exclusão também:", err, nos[0].le("k", v))
+		}
+	}
+}
+
+// A conferência depois da trava falha. O que já estava confirmado fica, seja de
+// antes (junto=false), seja de outro pedido que chegou no meio (junto=true).
+func TestConferenciaFalhaNaoDesfazOutra(t *testing.T) {
+	ctx := context.Background()
+	for _, junto := range []bool{false, true} {
+		nos := subirTeste(t, 3, 3)
+		travarBalde(t, nos, RegraTrava{})
+		v := nos[0].por(t, "k", "um")
+		if !junto {
+			nos[0].travar(t, "k", v, reterAte(modoConf, daqui(time.Hour), false))
+		}
+		var aceitos, falha, presos atomic.Int64
+		var uma sync.Once
+		for _, n := range nos[1:] {
+			f := func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path == "/i/aceitar" {
+					aceitos.Add(1)
+				}
+				if r.URL.Path != "/i/meta" || aceitos.Load() < 2 || falha.Load() == 2 {
+					return false
+				}
+				presos.Add(1)
+				for junto && presos.Load() < 2 { // os dois pedidos da conferência já chegaram
+					time.Sleep(time.Millisecond)
+				}
+				uma.Do(func() {
+					if junto {
+						falha.Store(2)
+						nos[2].travar(t, "k", v, reterAte(modoConf, daqui(2*time.Hour), false))
+						falha.Store(1)
+					}
+				})
+				http.Error(w, "caiu", 500)
+				return true
+			}
+			n.filtro.Store(&f)
+		}
+		err := nos[0].c.mudarTrava(ctx, "bal", "k", v, reterAte(modoConf, daqui(90*time.Minute), false))
+		for _, n := range nos {
+			n.filtro.Store(nil)
+		}
+		if err == nil {
+			t.Fatal("a conferência deveria falhar")
+		}
+		if x := nos[1].travaDe(t, "k", v); x.Modo != modoConf {
+			t.Errorf("junto=%v: trava confirmada sumiu: %+v", junto, x)
+		}
+	}
+}
+
+// Uma exclusão sem marca, de servidor desatualizado, é recusada em um servidor
+// no meio da exclusão certa. A certa, confirmada, não pode ser desfeita.
+func TestExclusaoComMarcaNaoVolta(t *testing.T) {
+	ctx := context.Background()
+	nos := subirTeste(t, 3, 3)
+	travarBalde(t, nos, RegraTrava{Modo: modoGov, Dias: 1})
+	v := nos[0].por(t, "k", "um")
+	nos[0].por(t, "k", "dois")
+	cop, err := nos[0].c.registro(ctx, bVersoes, chaveVersao("bal", "k", v))
+	if err != nil {
+		t.Fatal(err)
+	}
+	semMarca := &Meta{B: cop.B, K: cop.K, V: versaoTroca(versaoTroca(cop.V)), Vid: v, Seq: cop.Seq, Del: true, Mod: time.Now().UnixMilli()}
+	var uma sync.Once
+	f := func(_ http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/i/confirmar" {
+			uma.Do(func() {
+				if err := nos[2].c.arm.confirmar(semMarca); !errors.Is(err, errTravada) {
+					t.Error("aceitou a exclusão sem marca", err)
+				}
+			})
+		}
+		return false
+	}
+	nos[2].filtro.Store(&f)
+	espera(t, nos[0].exclui("k", v, true), "")
+	nos[2].filtro.Store(nil)
+	repararTodos(t, nos)
+	for _, n := range nos {
+		espera(t, n.le("k", v), "NoSuchVersion")
+		espera(t, n.le("k", ""), "dois")
+	}
+	integro(t, nos)
+}
+
+// O registro de uma "null" que já se foi não vale para a que veio depois.
+func TestTravaDeOutraNull(t *testing.T) {
+	reg, m := &Meta{}, &Meta{Vid: vidNulo, Seq: 7}
+	if err := reg.porTrava(Trava{Guarda: "ON", Seq: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if x, err := travaDaVersao(reg, m); err != nil || x != (Trava{}) {
+		t.Fatal(x, err)
+	}
+	m.Seq = 5
+	if x, err := travaDaVersao(reg, m); err != nil || x.Guarda != "ON" {
+		t.Fatal(x, err)
+	}
+}
+
+// Em balde com trava, toda gravação vira versão, diga o que disser o
+// versionamento: um servidor desatualizado pode tê-lo suspendido.
+func TestTravaMantemVersoes(t *testing.T) {
+	emAmbos(t, func(t *testing.T, nos []*noTeste) {
+		for _, st := range []string{"", versSuspenso} {
+			travarBalde(t, nos, RegraTrava{})
+			versionar(t, nos, st)
+			v := nos[0].por(t, "k"+st, "um")
+			if v == "" || v == vidNulo {
+				t.Fatalf("%q: gravou sem versão: %q", st, v)
+			}
+			nos[0].por(t, "k"+st, "dois")
+			espera(t, nos[0].le("k"+st, v), "um")
+		}
+	})
+}
+
+// A "null" de um dono é trocada depois da primeira conferência: a trava não pode
+// ser confirmada.
+func TestNullTrocadaDuranteTrava(t *testing.T) {
+	nos := subirTeste(t, 3, 3)
+	nos[0].por(t, "k", "um")
+	travarBalde(t, nos, RegraTrava{})
+	nos[0].travar(t, "k", vidNulo, guarda("OFF")) // já é a "null" de verdade em todos
+	so := nos[2].c.arm
+	id := hexAleatorio(16)
+	sha, _, err := so.gravarBlob(id, bytes.NewReader(make([]byte, tamCifrado(1))), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var uma sync.Once
+	f := func(_ http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/i/aceitar":
+			uma.Do(func() { // como se a trava anterior não tivesse chegado aqui
+				if err := so.db.Update(func(tx *bolt.Tx) error {
+					w := &Meta{B: bVersoes, K: chaveVersao("bal", "k", vidNulo), Vid: vidNulo, V: proximaVersao(nil), Blob: id, Tam: 1, Sha: sha, Mod: time.Now().UnixMilli()}
+					w.Seq = time.Now().UnixNano()
+					_, _, err := so.trocarRegistro(tx, w)
+					return err
+				}); err != nil {
+					t.Error(err)
+				}
+			})
+		case "/i/meta":
+			time.Sleep(100 * time.Millisecond) // a maioria responde antes dele
+		}
+		return false
+	}
+	nos[2].filtro.Store(&f)
+	err = nos[0].c.mudarTrava(context.Background(), "bal", "k", vidNulo, reterAte(modoConf, daqui(time.Hour), false))
+	nos[2].filtro.Store(nil)
+	espera(t, codigo(err), "ServiceUnavailable")
+}
+
+func semEspera(nos []*noTeste) {
+	for _, n := range nos {
+		n.baldes.ttl = -time.Second
+	}
+}
+
+// Enviar e remover o balde ao mesmo tempo: nunca os dois dão certo.
+func TestRemoverBaldeDuranteEnvio(t *testing.T) {
+	ctx := context.Background()
+	emAmbos(t, func(t *testing.T, nos []*noTeste) {
+		semEspera(nos)
+		saiu, ficou := 0, 0
+		for rod := range 60 {
+			nome := fmt.Sprint("balde", rod)
+			b := Balde{}
+			if rod%3 > 0 {
+				b = Balde{Versoes: versAtivo, Trava: &RegraTrava{Modo: modoConf, Dias: 1}}
+			}
+			if err := nos[0].criarBaldeCom(ctx, nome, b); err != nil {
+				t.Fatal(err)
+			}
+			var envio, remocao error
+			m := &Meta{B: nome, K: "k"}
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				time.Sleep(time.Duration(rand.Intn(max(1, 3000*(len(nos)-1)/2))) * time.Microsecond)
+				envio = nos[0].c.gravar(ctx, m, strings.NewReader("um"), 2, nil)
+			}()
+			go func() {
+				defer wg.Done()
+				time.Sleep(time.Duration(rand.Intn(1500)) * time.Microsecond)
+				remocao = nos[len(nos)-1].removerBalde(ctx, nome)
+			}()
+			wg.Wait()
+			if envio == nil && remocao == nil {
+				t.Fatalf("rodada %d: envio e remoção confirmados", rod)
+			}
+			if remocao == nil {
+				saiu++
+			}
+			if envio == nil {
+				ficou++
+				if _, err := nos[0].lerBalde(ctx, nome); err != nil {
+					t.Fatal("o arquivo ficou sem balde", err)
+				}
+				if _, err := nos[len(nos)-1].c.ler(ctx, nome, "k"); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		t.Log("saiu", saiu, "ficou", ficou)
+	})
+}
+
+// O envio entra inteiro depois de a remoção ter visto o balde vazio.
+func TestEnvioDepoisDaConferenciaDaRemocao(t *testing.T) {
+	ctx := context.Background()
+	for _, trava := range []*RegraTrava{nil, {}} {
+		nos := subirTeste(t, 3, 3)
+		semEspera(nos)
+		if trava != nil {
+			travarBalde(t, nos, *trava)
+		}
+		var marcas atomic.Int64
+		var uma sync.Once
+		f := func(_ http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path == "/i/prometer" && marcas.Add(1) == 2 { // a 1ª é a da marca
+				uma.Do(func() { nos[0].por(t, "k", "um") })
+			}
+			return false
+		}
+		nos[2].filtro.Store(&f)
+		err := nos[1].removerBalde(ctx, "bal")
+		nos[2].filtro.Store(nil)
+		espera(t, codigo(err), "BucketNotEmpty")
+		espera(t, nos[1].le("k", ""), "um")
+	}
+}
+
+// Uma queda deixa a marca da remoção: o balde segue gravável e removível.
+func TestQuedaNaRemocaoDoBalde(t *testing.T) {
+	ctx := context.Background()
+	nos := subirTeste(t, 3, 3)
+	semEspera(nos)
+	marcar := func() {
+		if err := nos[0].mudarBaldeSe(ctx, "bal", func(b *Balde) error { b.Saindo = "caiu"; return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	marcar()
+	nos[1].por(t, "k", "um")
+	if b, err := nos[2].lerBalde(ctx, "bal"); err != nil || b.Saindo != "" {
+		t.Fatal(b, err)
+	}
+	espera(t, codigo(nos[2].removerBalde(ctx, "bal")), "BucketNotEmpty")
+	nos[1].apagar(t, "k", "")
+	marcar()
+	espera(t, codigo(nos[2].removerBalde(ctx, "bal")), "")
+}
+
+// Remover o balde tira as travas de versões que já não existem, e só elas.
+func TestRemoverBaldeLimpaTravas(t *testing.T) {
+	ctx := context.Background()
+	emAmbos(t, func(t *testing.T, nos []*noTeste) {
+		semEspera(nos)
+		travarBalde(t, nos, RegraTrava{})
+		sobra := chaveVersao("bal", "k", vidNulo)
+		if err := nos[0].c.mudarRegistro(ctx, bTravas, sobra, func(*Meta) (*Meta, error) {
+			m := &Meta{}
+			return m, m.porTrava(Trava{Guarda: "ON", Seq: 5, Op: "x"})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		v := nos[0].por(t, "outro", "um")
+		nos[0].travar(t, "outro", v, guarda("ON"))
+		tem := func(chave string) bool {
+			r, err := nos[0].c.registro(ctx, bTravas, chave)
+			return err != nil || r.vivo()
+		}
+		if len(nos) > 1 {
+			nos[2].fora.Store(true) // sem todos, não dá para saber
+			nos[0].c.limparTravas(ctx, "bal")
+			if !tem(sobra) {
+				t.Fatal("limpou sem ouvir todos")
+			}
+			nos[2].fora.Store(false)
+			for _, n := range nos[0].c.nos {
+				n.foraAte.Store(0)
+			}
+		}
+		nos[0].c.limparTravas(ctx, "bal")
+		if tem(sobra) || !tem(chaveVersao("bal", "outro", v)) {
+			t.Fatal("limpou errado")
+		}
+		espera(t, nos[0].exclui("outro", v, true), "AccessDenied")
+		nos[0].travar(t, "outro", v, guarda("OFF"))
+		espera(t, nos[0].exclui("outro", v, false), "")
+		if err := errors.Join(nos[0].removerBalde(ctx, "bal"), nos[0].criarBaldeNome(ctx, "bal")); err != nil {
+			t.Fatal(err)
+		}
+		nos[0].por(t, "k", "novo")
+		espera(t, nos[0].le("k", ""), "novo")
+	})
+}
+
+func TestXMLDeTravaExato(t *testing.T) {
+	const ok = "<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>2099-01-01T00:00:00Z</RetainUntilDate></Retention>"
+	for x, quer := range map[string]string{
+		ok: "",
+		"<?xml version=\"1.0\"?>\n" + strings.Replace(ok, ">", " xmlns=\""+xmlnsS3+"\">\n ", 1) + "\n<!-- fim -->\n": "",
+		strings.Replace(ok, "<Mode>", "<Mode>COMPLIANCE</Mode><Mode>", 1):                                            "MalformedXML",
+		strings.Replace(ok, "<Mode>", "<x:Mode xmlns:x=\"urn:x\">COMPLIANCE</x:Mode><Mode>", 1):                      "MalformedXML",
+		strings.Replace(ok, ">", " xmlns=\"urn:x\">", 1):                                                             "MalformedXML",
+		strings.Replace(ok, "GOVERNANCE", "GOVERNANCE<b/>", 1):                                                       "MalformedXML",
+		strings.Replace(ok, "GOVERNANCE", "GOV<b>x</b>ERNANCE", 1):                                                   "MalformedXML",
+		strings.Replace(ok, "<Mode>", "lixo<Mode>", 1):                                                               "MalformedXML",
+		ok + "lixo": "MalformedXML",
+		ok + ok:     "MalformedXML",
+		"lixo" + ok: "MalformedXML",
+		"":          "MalformedXML",
+	} {
+		if err := lerXMLExato([]byte(x), &xmlRetencao{}); codigo(err) != quer {
+			t.Errorf("%q: %v", x, err)
+		}
+	}
+}
+
+func TestExigirSoma(t *testing.T) {
+	for _, c := range []struct {
+		r    *http.Request
+		quer bool
+	}{
+		{pedidoEtiq(""), false},
+		{pedidoEtiq("", "Content-Md5", "x"), true},
+		{pedidoEtiq("", "X-Amz-Checksum-Sha256", "x"), true},
+		{pedidoEtiq("", "X-Amz-Trailer", "x-amz-checksum-crc32"), false},
+		{pedidoEtiq("", "X-Amz-Trailer", "x-amz-checksum-crc32", "X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD"), false},
+		{pedidoEtiq("", "X-Amz-Trailer", "x-amz-checksum-nada", "X-Amz-Content-Sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER"), false},
+		{pedidoEtiq("", "X-Amz-Trailer", "x-amz-checksum-crc32", "X-Amz-Content-Sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER"), true},
+	} {
+		if (exigirSoma(c.r) == nil) != c.quer {
+			t.Errorf("%v", c.r.Header)
+		}
+	}
 }
 
 // Travar, apagar, etiquetar, gravar e reparar ao acaso, com um servidor que sai

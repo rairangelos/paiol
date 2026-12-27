@@ -391,6 +391,21 @@ func (c *Cluster) excluirVersaoFurando(ctx context.Context, b, k, vid string, fu
 	if err := c.espalhar(ctx, morta, c.donos(b, k)); err != nil {
 		return nil, err
 	}
+	// Uma exclusão sem marca, de um servidor desatualizado, pode ter sido recusada
+	// em algum servidor e posto a versão à frente desta: o reparo a traria de volta.
+	for tent := 0; comTrava; tent++ {
+		x := c.emTodos(ctx, bVersoes, morta.K)
+		if !x.vivo() || x.seq() != morta.Seq {
+			break
+		}
+		if tent == 10 {
+			return nil, errQuorum
+		}
+		morta.V = versaoTroca(x.V)
+		if err := c.espalhar(ctx, morta, c.donos(b, k)); err != nil {
+			return nil, err
+		}
+	}
 	if comTrava { // só agora: com a exclusão na maioria, quem travar a encontra
 		c.esquecerTrava(ctx, morta.K, func(t *Trava) bool { return t.Apagada && t.Seq == morta.Seq })
 	}

@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -396,6 +398,36 @@ func (c *Cluster) esquecerTrava(ctx context.Context, chave string, se func(*Trav
 	c.mudarRegistro(ctx, bTravas, chave, tirar)
 }
 
+// limparTravas tira os registros de trava de um balde que está saindo. Só saem
+// os de versões que já não existem: sobram se algo caiu no meio de uma mudança,
+// e o da "null" impediria gravar a mesma chave em um balde recriado sem
+// versionamento. Na dúvida, o registro fica.
+func (c *Cluster) limparTravas(ctx context.Context, balde string) {
+	var regs []*Meta
+	c.listar(ctx, bTravas, balde+"\x00", "", func(m *Meta) (string, bool) { regs = append(regs, m); return "", false })
+	for _, r := range regs {
+		if t, err := r.lerTrava(); err == nil && t != nil && c.sumiuDeTodos(ctx, r.K) {
+			c.esquecerTrava(ctx, r.K, func(x *Trava) bool { return *x == *t })
+		}
+	}
+}
+
+// sumiuDeTodos diz se todos os servidores responderam que não têm a versão.
+func (c *Cluster) sumiuDeTodos(ctx context.Context, chave string) bool {
+	b, k := origem(bVersoes, chave)
+	for _, n := range c.nos {
+		v, err := c.noMeta(ctx, n, bVersoes, chave)
+		if err != nil || v.vivo() {
+			return false
+		}
+		o, err := c.noMeta(ctx, n, b, k)
+		if err != nil || o.vivo() && chaveVersao(b, k, o.versaoS3()) == chave {
+			return false
+		}
+	}
+	return true
+}
+
 // ---------- disco ----------
 
 // conferirTrava é a última barreira, em cada servidor, para o que não passou
@@ -477,6 +509,9 @@ func lerRetencao(data string) (int64, error) {
 	if !t.After(time.Now()) {
 		return 0, eDataPassada
 	}
+	if t.After(time.Now().AddDate(100, 0, 0)) { // e do ano 9999 em diante, alguns clientes nem leem a data
+		return 0, &Erro{"InvalidArgument", "A retenção pode ir até 100 anos à frente.", 400}
+	}
 	return t.UnixMilli(), nil
 }
 
@@ -484,6 +519,20 @@ var cabecalhosTrava = []string{"X-Amz-Object-Lock-Mode", "X-Amz-Object-Lock-Reta
 
 // travaDoPedido lê a trava que vem junto de uma gravação; nil se não houver.
 func travaDoPedido(r *http.Request) (*Trava, error) {
+	// Um engano no nome ou no valor não pode virar um arquivo sem trava.
+	for _, c := range []map[string][]string{r.Header, r.URL.Query()} {
+		for k, vs := range c {
+			if !strings.HasPrefix(strings.ToLower(k), "x-amz-object-lock") {
+				continue
+			}
+			if !slices.ContainsFunc(cabecalhosTrava, func(x string) bool { return strings.EqualFold(x, k) }) {
+				return nil, eNaoImplementado
+			}
+			if slices.Contains(vs, "") {
+				return nil, &Erro{"InvalidArgument", "O valor de " + strings.ToLower(k) + " está vazio.", 400}
+			}
+		}
+	}
 	var v [3]string
 	for i, k := range cabecalhosTrava {
 		var err error
@@ -538,9 +587,11 @@ func (s *Servidor) conferirTravaPedida(ctx context.Context, m *Meta) error {
 // exigirSoma pede, como o S3, um Content-MD5 ou checksum. O valor, se vier no
 // cabeçalho, é conferido por novoCorpo.
 func exigirSoma(r *http.Request) error {
-	tem := r.Header.Get("Content-Md5") != "" || strings.HasPrefix(strings.ToLower(r.Header.Get("X-Amz-Trailer")), "x-amz-checksum-")
+	sha := r.Header.Get("X-Amz-Content-Sha256")
+	noFim := strings.HasPrefix(sha, "STREAMING-") && strings.HasSuffix(sha, "-TRAILER")
+	tem := r.Header.Get("Content-Md5") != ""
 	for a := range somas {
-		tem = tem || r.Header.Get("X-Amz-Checksum-"+a) != ""
+		tem = tem || r.Header.Get("X-Amz-Checksum-"+a) != "" || noFim && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Amz-Trailer")), "x-amz-checksum-"+a)
 	}
 	if !tem {
 		return &Erro{"InvalidRequest", "Pedidos com trava de objetos exigem o cabeçalho Content-MD5 ou x-amz-checksum-*.", 400}
@@ -565,6 +616,47 @@ func porCabecalhosTrava(w http.ResponseWriter, t Trava) {
 }
 
 type restoXML []struct{ XMLName xml.Name }
+
+// lerXMLExato recusa o que o xml.Unmarshal aceita calado: elemento repetido (o
+// último venceria) ou de outro namespace, texto misturado com elementos e
+// qualquer coisa fora da raiz.
+func lerXMLExato(corpo []byte, x any) error {
+	type no struct {
+		filhos map[string]bool
+		texto  bool
+	}
+	pilha := []*no{{filhos: map[string]bool{}}} // a primeira posição é o documento
+	d := xml.NewDecoder(bytes.NewReader(corpo))
+	for {
+		tk, err := d.Token()
+		if err == io.EOF {
+			break
+		} else if err != nil {
+			return eXML
+		}
+		n := pilha[len(pilha)-1]
+		switch tk := tk.(type) {
+		case xml.StartElement:
+			outro := tk.Name.Space != "" && tk.Name.Space != xmlnsS3
+			if outro || n.filhos[tk.Name.Local] || len(pilha) == 1 && len(n.filhos) > 0 {
+				return eXML
+			}
+			n.filhos[tk.Name.Local] = true
+			pilha = append(pilha, &no{filhos: map[string]bool{}})
+		case xml.EndElement:
+			pilha = pilha[:len(pilha)-1]
+		case xml.CharData:
+			n.texto = n.texto || len(bytes.TrimSpace(tk)) > 0
+		}
+		if n.texto && len(n.filhos) > 0 {
+			return eXML
+		}
+	}
+	if xml.Unmarshal(corpo, x) != nil {
+		return eXML
+	}
+	return nil
+}
 
 type xmlRetencao struct {
 	XMLName xml.Name `xml:"Retention"`
@@ -622,13 +714,13 @@ func (s *Servidor) travaObjeto(w http.ResponseWriter, r *http.Request, balde, ch
 	var mudar func(*Trava, time.Time) error
 	if guarda {
 		var x xmlGuarda
-		if xml.Unmarshal(corpo, &x) != nil || len(x.Resto) > 0 || x.Status != "ON" && x.Status != "OFF" {
+		if lerXMLExato(corpo, &x) != nil || len(x.Resto) > 0 || x.Status != "ON" && x.Status != "OFF" {
 			return eXML
 		}
 		mudar = func(t *Trava, _ time.Time) error { t.Guarda = x.Status; return nil }
 	} else {
 		var x xmlRetencao
-		if xml.Unmarshal(corpo, &x) != nil || len(x.Resto) > 0 || (x.Mode == "") != (x.Ate == "") || x.Mode != "" && !modoOK(x.Mode) {
+		if lerXMLExato(corpo, &x) != nil || len(x.Resto) > 0 || (x.Mode == "") != (x.Ate == "") || x.Mode != "" && !modoOK(x.Mode) {
 			return eXML
 		}
 		var ate int64
@@ -672,7 +764,7 @@ type xmlTravaBalde struct {
 
 func lerRegraTrava(corpo []byte) (*RegraTrava, error) {
 	var x xmlTravaBalde
-	if xml.Unmarshal(corpo, &x) != nil || x.ObjectLockEnabled != "Enabled" || len(x.Rule) > 1 || len(x.Resto) > 0 {
+	if lerXMLExato(corpo, &x) != nil || x.ObjectLockEnabled != "Enabled" || len(x.Rule) > 1 || len(x.Resto) > 0 {
 		return nil, eXML
 	}
 	g := &RegraTrava{}

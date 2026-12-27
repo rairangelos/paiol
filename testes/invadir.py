@@ -228,6 +228,35 @@ try:
     resiste(inteiros() and st(como(RAIZ, "DELETE", f"/cofre/comp?versionId={tv}", b"", FURA)) == 403, "sobrescrever, apagar, etiquetar e copiar por cima do travado")
     passou = [c for c in ({"X-Amz-Object-Lock-Mode": "COMPLIANCE"}, {"X-Amz-Object-Lock-Mode": "X", "X-Amz-Object-Lock-Retain-Until-Date": F}, {"X-Amz-Object-Lock-Legal-Hold": "SIM"}, {"X-Amz-Object-Lock-Mode": "COMPLIANCE", "X-Amz-Object-Lock-Retain-Until-Date": "ontem"}, {"X-Amz-Object-Lock-Legal-Hold": "ON"}) if st(como(ESCC, "PUT", "/cofre/ruim", b"x", c)) != 400]
     resiste(not passou and st(como(ESC, "PUT", "/fotos/ruim", b"x", {**md5(b"x"), "X-Amz-Object-Lock-Legal-Hold": "ON"})) == 400 and st(como(ESCC, "GET", "/cofre/ruim")) == 404, f"trava malfeita no envio não vira arquivo sem trava {passou[:2]}")
+    LONGE = ("9999-12-31T23:59:59-23:59", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 86400 * 36600)))
+    s.put_object(Bucket="cofre", Key="longe", Body=b"x")
+    passou = [d for d in LONGE if st(poe(ESCC, "/cofre/longe?retention", RT("COMPLIANCE", d))) != 400 or st(como(ESCC, "PUT", "/cofre/longe", b"y", {**md5(b"y"), "X-Amz-Object-Lock-Mode": "COMPLIANCE", "X-Amz-Object-Lock-Retain-Until-Date": d})) != 400]
+    resiste(not passou and s.get_object(Bucket="cofre", Key="longe")["Body"].read() == b"x", f"retenção além de 100 anos, que o cliente nem consegue ler {passou}")
+    up1 = s.create_multipart_upload(Bucket="cofre", Key="partes")["UploadId"]; et = s.upload_part(Bucket="cofre", Key="partes", UploadId=up1, PartNumber=1, Body=b"p")["ETag"]
+    fimx = f"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{et}</ETag></Part></CompleteMultipartUpload>".encode()
+    passou = [(c, n) for n, cam, x in (("cofre", "/cofre/ruim", b"x"), ("comum", "/fotos/ruim", b"x"), ("fim", f"/cofre/partes?uploadId={up1}", fimx)) for c in ({"X-Amz-Object-Lock-Modo": "COMPLIANCE"}, {"X-Amz-Object-Lock-Legal-Hold": ""}, {"X-Amz-Object-Lock-Mode": ""}, {"X-Amz-Object-Lock-Legal-Hold": "ON"}) if not (n == "cofre" and c.get("X-Amz-Object-Lock-Legal-Hold") == "ON") and st(como(RAIZ, "POST" if n == "fim" else "PUT", cam, x, {**md5(x), **c})) not in (400, 501)]
+    resiste(not passou and st(como(RAIZ, "GET", "/cofre/partes")) == 404 and st(como(RAIZ, "GET", "/fotos/ruim")) == 404, f"cabeçalho de trava desconhecido, vazio ou fora de hora {passou[:2]}")
+    RG = lambda m: b"<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule>" + m + b"</Rule></ObjectLockConfiguration>"
+    PD = b"<DefaultRetention><Mode>GOVERNANCE</Mode><Days>1</Days></DefaultRetention>"
+    ruins = [("/cofre/longe?retention", x) for x in (RT("GOVERNANCE", F).replace(b"<Mode>", b"<Mode>COMPLIANCE</Mode><Mode>"), RT("GOVERNANCE", F).replace(b"<Mode>", b"<x:Mode xmlns:x='urn:x'>COMPLIANCE</x:Mode><Mode>"), RT("GOVERNANCE", F).replace(b"</Mode>", b"<b/></Mode>"), RT("GOVERNANCE", F) + b"lixo", RT("GOVERNANCE", F) * 2, RT("GOVERNANCE", F).replace(b"</Retention>", f"<RetainUntilDate>{F0}</RetainUntilDate></Retention>".encode()))]
+    ruins += [("/cofre/longe?legal-hold", x) for x in (HO("ON").replace(b"</LegalHold>", b"<Status>OFF</Status></LegalHold>"), HO("ON") + HO("OFF"), HO("ON<b/>"))] + [("/cofre?object-lock", RG(x)) for x in (PD * 2, PD.replace(b"<Days>", b"<Days>9</Days><Days>"), PD.replace(b"</Mode>", b"</Mode><Mode>COMPLIANCE</Mode>"))]
+    passou = [(c, x) for c, x in ruins if st(poe(RAIZ, c, x)) != 400]
+    resiste(not passou and st(como(RAIZ, "GET", "/cofre/longe?retention")) == 404, f"XML de trava ambíguo {passou[:2]}")
+    r = [st(como(ESCC, "PUT", "/cofre/ruim", b"x", {"X-Amz-Trailer": x, "X-Amz-Object-Lock-Legal-Hold": "ON"})) for x in ("x-amz-checksum-crc32", "x-amz-checksum-nada")]
+    resiste(r == [400, 400] and st(como(ESCC, "GET", "/cofre/ruim")) == 404, f"envio com trava que só promete a soma {r}")
+    dois, casos = [], []
+    def disputa(i):
+        nome = f"sai{i}"; s.create_bucket(Bucket=nome, ObjectLockEnabledForBucket=True); rs = {}
+        def envia():
+            time.sleep(5.98 + i % 8 * 0.008) # a remoção espera 6 s antes de conferir se o balde está vazio
+            rs["p"] = st(como(RAIZ, "PUT", f"/{nome}/k", b"x", {**md5(b"x"), "X-Amz-Object-Lock-Mode": "COMPLIANCE", "X-Amz-Object-Lock-Retain-Until-Date": F0}))
+        t = threading.Thread(target=envia); t.start(); rs["d"] = st(pedir("DELETE", f"/{nome}", assinar(*RAIZ, "DELETE", f"/{nome}"), espera=30)); t.join(); casos.append(rs)
+        if rs == {"p": 200, "d": 204} or 0 in rs.values() or (rs["p"] == 200) != (st(como(RAIZ, "GET", f"/{nome}/k")) == 200): dois.append(rs)
+    for lote in range(3):
+        ts = [threading.Thread(target=disputa, args=(lote * 8 + i,)) for i in range(8)]; [t.start() for t in ts]; [t.join() for t in ts]
+    dois += [] if len(casos) == 24 else ["rodada perdida"]
+    print("   ", {str(x): casos.count(x) for x in casos})
+    resiste(not dois, f"remover o balde enquanto chega um arquivo travado {dois[:3]}")
     fim = []
     def ataca(i):
         for j in range(15):

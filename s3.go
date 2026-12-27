@@ -48,6 +48,9 @@ type Balde struct {
 	Versoes string            `json:"versoes,omitempty"` // Enabled, Suspended ou vazio (nunca ligado)
 	Etiq    map[string]string `json:"etiq,omitempty"`
 	Trava   *RegraTrava       `json:"trava,omitempty"` // trava de objetos; nil = desligada
+	// Saindo marca, em cluster, a remoção em curso. Quem grava no balde a tira, e
+	// a remoção desiste. Se uma queda a deixar para trás, não atrapalha nada.
+	Saindo string `json:"saindo,omitempty"`
 }
 
 type RegraCors struct {
@@ -104,6 +107,7 @@ func novoServidor(cfg *Config, c *Cluster) *Servidor {
 		}
 		return b.Trava, nil
 	}
+	c.segura = s.segurarBalde
 	return s
 }
 
@@ -519,11 +523,65 @@ func (s *Servidor) mudarBaldeSe(ctx context.Context, nome string, f func(*Balde)
 	return err
 }
 
+// segurarBalde é chamada depois de um objeto entrar no balde. Em balde com
+// trava, pergunta sempre aos servidores; nos outros, o que este lembra do balde
+// basta, porque a remoção espera todos verem a marca antes de conferir a lista.
+func (s *Servidor) segurarBalde(ctx context.Context, nome string) error {
+	b, err := s.balde(ctx, nome)
+	if err != nil || b.Trava == nil && b.Saindo == "" {
+		return err
+	}
+	if b, err = s.lerBalde(ctx, nome); err != nil || b.Saindo == "" {
+		return err
+	}
+	return s.mudarBaldeSe(ctx, nome, func(b *Balde) error { b.Saindo = ""; return nil })
+}
+
+// removerBalde remove um balde vazio, sem perder um objeto que esteja chegando.
 func (s *Servidor) removerBalde(ctx context.Context, nome string) error {
+	ctx = context.WithoutCancel(ctx)
 	s.baldes.tirar(nome)
 	if _, err := s.balde(ctx, nome); err != nil {
 		return err
 	}
+	marca := ""
+	if s.c.unico() {
+		s.c.saida.Lock()
+		defer s.c.saida.Unlock()
+	} else {
+		if err := s.baldeVazio(ctx, nome); err != nil { // sem marcar nem esperar à toa
+			return err
+		}
+		marca = hexAleatorio(8)
+		if err := s.mudarBaldeSe(ctx, nome, func(b *Balde) error { b.Saindo = marca; return nil }); err != nil {
+			return err
+		}
+		s.esperarBalde()
+	}
+	if err := s.baldeVazio(ctx, nome); err != nil {
+		return err
+	}
+	s.c.limparTravas(ctx, nome)
+	err := s.c.mudarRegistro(ctx, bBaldes, nome, func(m *Meta) (*Meta, error) {
+		if m == nil {
+			return nil, eSemBalde
+		}
+		var b Balde
+		if err := json.Unmarshal(m.Dados, &b); err != nil {
+			return nil, err
+		}
+		if marca != "" && b.Saindo == "" {
+			return nil, eBaldeCheio // chegou um objeto
+		} else if marca != "" && b.Saindo != marca {
+			return nil, &Erro{"OperationAborted", "Outra remoção deste balde está em andamento.", 409}
+		}
+		return &Meta{Del: true}, nil
+	})
+	s.baldes.tirar(nome)
+	return err
+}
+
+func (s *Servidor) baldeVazio(ctx context.Context, nome string) error {
 	vazio := true
 	achou := func(*Meta) (string, bool) { vazio = false; return "", true }
 	if err := s.c.listar(ctx, nome, "", "", achou); err != nil {
@@ -535,14 +593,7 @@ func (s *Servidor) removerBalde(ctx context.Context, nome string) error {
 	if !vazio {
 		return eBaldeCheio
 	}
-	err := s.c.mudarRegistro(ctx, bBaldes, nome, func(m *Meta) (*Meta, error) {
-		if m == nil {
-			return nil, eSemBalde
-		}
-		return &Meta{Del: true}, nil
-	})
-	s.baldes.tirar(nome)
-	return err
+	return nil
 }
 
 func (s *Servidor) apagarBalde(w http.ResponseWriter, r *http.Request, nome string) error {
@@ -1623,6 +1674,9 @@ func (j *juntar) Read(p []byte) (int, error) {
 }
 
 func (s *Servidor) concluirEnvio(w http.ResponseWriter, r *http.Request, balde, chave string, as *ctxAssin) error {
+	if t, err := travaDoPedido(r); err != nil || t != nil {
+		return &Erro{"InvalidArgument", "A trava vai no início do envio em partes, não na conclusão.", 400}
+	}
 	id := r.URL.Query().Get("uploadId")
 	// Aqui o x-amz-checksum-* fala do objeto inteiro, não do corpo deste pedido.
 	algo, somaEsp := "", ""
