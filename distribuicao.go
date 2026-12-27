@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -17,6 +18,9 @@ import (
 // completa de reparo, começada com todos no ar e com a mesma lista: daí em
 // diante, tudo o que alguém tinha chegou aos donos. A certeza fica no disco, e
 // vale para esta pasta de dados e esta lista de servidores.
+
+// errMudanca é a falta de um servidor que só faz diferença até isso acabar.
+var errMudanca = fmt.Errorf("a mudança de servidores ainda não terminou: %w", errQuorum)
 
 type distribuicao struct {
 	Config string `json:"config"`

@@ -78,6 +78,14 @@ def cli(*a, i=0, n=1):
     return r.stdout + r.stderr
 
 
+def assentar(n):
+    """Espera a mudança de servidores terminar: antes disso, listar exige todos no ar."""
+    for _ in range(90):
+        if "Mudança de servidores: terminada" in cli("estado", n=n): return
+        time.sleep(1)
+    raise SystemExit("a mudança de servidores não terminou: " + cli("estado", n=n))
+
+
 def blobs(i, n):
     return [os.path.join(d, f) for d, _, fs in os.walk(f"{TMP}/c{n}/{i}/blobs") for f in fs]
 
@@ -343,11 +351,32 @@ def versoes_cluster(cs, n):
     certo(all(le(cs[2], k) == f"{k} 2".encode() and erro(lambda: le(cs[2], k, VersionId=v[k][3]), "NoSuchVersion") for k in ks[6:]) and all(le(cs[2], k, VersionId=x) == f"{k} {j}".encode() for k in ks for j, x in enumerate(v[k][:3])), "cluster: versão apagada não ressuscita, e as outras estão inteiras")
 
 
+def cedo(cs, n):
+    """Um servidor cai antes de a mudança de servidores terminar."""
+    cs[0].put_object(Bucket="nuvem", Key="cedo", Body=b"um")
+    matar(1, n)
+    certo("Mudança de servidores: em andamento" in cli("estado", n=n), "mudança de servidores: estado mostra que não terminou")
+    for i in (0, 2, 3):
+        cs[i].put_object(Bucket="nuvem", Key="cedo", Body=b"%d" % i)
+        certo(cs[2 if i == 0 else 0].get_object(Bucket="nuvem", Key="cedo")["Body"].read() == b"%d" % i, f"mudança de servidores, um fora: grava e lê ({i})")
+        try: cs[i].list_objects_v2(Bucket="nuvem"); e = "listou"
+        except ClientError as x: e = x.response["Error"]["Code"] + x.response["Error"]["Message"]
+        certo("ServiceUnavailable" in e and "ainda não terminou" in e, f"mudança de servidores, um fora: listar diz o motivo ({i})")
+    ligar(1, n, PAIOL_REPARO_SEGUNDOS="600")
+    time.sleep(3.5)  # os outros o dão por fora do ar por 3 s
+    certo(all([o["Key"] for o in c.list_objects_v2(Bucket="nuvem")["Contents"]] == ["cedo"] for c in cs), "mudança de servidores: o servidor voltou e tudo lista")
+    cs[1].delete_object(Bucket="nuvem", Key="cedo")
+
+
 def cluster():
     n = 4
-    for i in range(n): ligar(i, n)
+    for i in range(n): ligar(i, n, PAIOL_REPARO_SEGUNDOS="600")  # a mudança de servidores demora a terminar
     cs = [cliente(i, n) for i in range(n)]
     cs[0].create_bucket(Bucket="nuvem")
+    cedo(cs, n)
+    for i in range(n): matar(i, n); ligar(i, n)
+    assentar(n)
+    certo(True, "estado mostra o fim da mudança de servidores")
     dados = {f"o{i}": os.urandom(150_000 + i) for i in range(40)}
     for i, (k, d) in enumerate(dados.items()): cs[i % n].put_object(Bucket="nuvem", Key=k, Body=d)
     qtd = [len(blobs(i, n)) for i in range(n)]
@@ -414,7 +443,7 @@ def expansao():
         try:
             if len({len(blobs(i, 3)) for i in range(3)}) == 1: break
         except OSError: pass
-    time.sleep(3)
+    assentar(3)
     matar(0, 3)  # o servidor original some
     certo({x["Key"]: c.get_object(Bucket="fotos", Key=x["Key"])["Body"].read() for x in c.list_objects_v2(Bucket="fotos")["Contents"]} == antes, "de 1 para 3 servidores: dados migrados, original pode cair")
     certo(len(vers) > 5 and lv(c) == vers, "de 1 para 3 servidores: versões migradas")

@@ -256,6 +256,47 @@ func TestOriginalMudo(t *testing.T) {
 	}
 }
 
+// Enquanto a mudança de servidores não termina, a recusa diz o motivo.
+func TestRecusaDizQueAMudancaNaoTerminou(t *testing.T) {
+	ctx := context.Background()
+	nos := novoGrupo(t, 3).ligar(3, 0, 1, 2)
+	if err := nos[0].criarBaldeNome(ctx, "bal"); err != nil {
+		t.Fatal(err)
+	}
+	listar := func() error {
+		return nos[1].c.listar(ctx, "bal", "", "", func(*Meta) (string, bool) { return "", false })
+	}
+	terminou := func(quer bool) {
+		t.Helper()
+		for _, e := range nos[1].c.estados(ctx) {
+			if e.NoAr && e.Distribuido != quer {
+				t.Fatalf("%s: distribuido = %v", e.Servidor, e.Distribuido)
+			}
+		}
+	}
+	nos[2].fora.Store(true)
+	terminou(false)
+	for _, err := range []error{listar(), nos[1].marcar("x"), nos[1].removerBalde(ctx, "bal")} {
+		if !errors.Is(err, errQuorum) || paraErro(err) != eMudanca {
+			t.Error("não disse o motivo:", err)
+		}
+	}
+	nos[2].fora.Store(false)
+	if err := errors.Join(listar(), nos[1].marcar("y")); err != nil {
+		t.Error(err)
+	}
+	assentar(t, nos)
+	terminou(true)
+	nos[2].fora.Store(true)
+	if err := listar(); err != nil {
+		t.Error(err)
+	}
+	nos[0].fora.Store(true)
+	if err := listar(); paraErro(err) != eIndisponivel {
+		t.Error(err)
+	}
+}
+
 // Com o cluster já grande, os donos trocam: só um dos novos conhece o registro,
 // e a cópia dele é velha. Os antigos, que têm a nova, não respondem à promessa.
 func TestDonosTrocamComCopiaVelha(t *testing.T) {

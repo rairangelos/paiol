@@ -687,7 +687,7 @@ func (c *Cluster) mudarRegistro(ctx context.Context, b, k string, f func(vig *Me
 	donos := ordem[:c.copias]
 	certo := c.distribuido.Load()
 	if !certo && !c.mesmaLista(ctx) {
-		return errQuorum
+		return errMudanca
 	}
 	maior := ""
 	var mudos []*No // donos que não responderam à última rodada
@@ -765,7 +765,7 @@ func (c *Cluster) mudarRegistro(ctx context.Context, b, k string, f func(vig *Me
 			if m, err := c.noMeta(ctx, n, b, k); err == nil {
 				ant = maisNovo(ant, m)
 			} else if !certo {
-				return errQuorum // só ele pode saber que o registro existe
+				return errMudanca // só ele pode saber que o registro existe
 			}
 		}
 		if ant != nil && ant.V >= v {
@@ -1155,8 +1155,11 @@ func (c *Cluster) listarPag(ctx context.Context, b, prefixo, desde string, pag i
 		// Todo item está em ao menos "escrita" servidores: até escrita-1
 		// ausentes, a lista ainda é completa. Antes de tudo chegar aos donos, um
 		// item pode estar em um só (veja distribuicao.go).
-		if falhas >= c.escrita() || falhas > 0 && !c.distribuido.Load() {
+		if falhas >= c.escrita() {
 			return errQuorum
+		}
+		if falhas > 0 && !c.distribuido.Load() {
+			return errMudanca
 		}
 		ks := make([]string, 0, len(junto))
 		for k := range junto {
@@ -1205,6 +1208,7 @@ type Estado struct {
 	Total       int64  `json:"total"`
 	Corrompidos int64  `json:"leituras_corrompidas"`
 	Reparo      int64  `json:"ultimo_reparo"`
+	Distribuido bool   `json:"distribuido"` // a última mudança de servidores terminou; falta em servidor desatualizado
 	Hora        int64  `json:"hora"`
 	Config      string `json:"config"`
 	Erro        string `json:"erro,omitempty"`
@@ -1227,7 +1231,7 @@ func (c *Cluster) estadoLocal() Estado {
 		e.Frios, e.FriosTam = c.arm.friosCache()
 		e.PoraoLivre, e.PoraoTotal = discoDe(c.arm.p.dir)
 	}
-	return Estado{Frios: e.Frios, FriosTam: e.FriosTam, PoraoLivre: e.PoraoLivre, PoraoTotal: e.PoraoTotal, Servidor: c.eu.url, NoAr: true, Livre: l, Total: t, Corrompidos: c.corrompidos.Load(), Reparo: c.ultReparo.Load(), Hora: time.Now().UnixMilli(), Config: c.config(), Versiona: true}
+	return Estado{Frios: e.Frios, FriosTam: e.FriosTam, PoraoLivre: e.PoraoLivre, PoraoTotal: e.PoraoTotal, Servidor: c.eu.url, NoAr: true, Livre: l, Total: t, Corrompidos: c.corrompidos.Load(), Reparo: c.ultReparo.Load(), Distribuido: c.distribuido.Load(), Hora: time.Now().UnixMilli(), Config: c.config(), Versiona: true}
 }
 
 func (c *Cluster) estados(ctx context.Context) []Estado {
