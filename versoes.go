@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -98,7 +99,9 @@ func (m *Meta) comoObjeto() *Meta {
 
 // novoVid põe as versões mais novas primeiro na ordem do índice, que é a ordem
 // em que o S3 as lista.
-func novoVid(seq int64) string { return fmt.Sprintf("%016x", ^uint64(seq)) + hexAleatorio(8) }
+func novoVid(seq int64) string { return inicioVid(seq) + hexAleatorio(8) }
+
+func inicioVid(seq int64) string { return fmt.Sprintf("%016x", ^uint64(seq)) }
 
 func seqDoVid(vid string) int64 {
 	n, _ := strconv.ParseUint(vid[:16], 16, 64)
@@ -256,68 +259,86 @@ func (c *Cluster) excluirVersao(ctx context.Context, b, k, vid string, cond func
 		t.Lock()
 		defer t.Unlock()
 	}
-	var apagada *Meta
-	for range 10 {
-		vig, err := c.registro(ctx, b, k)
+	vig, err := c.registro(ctx, b, k)
+	if err != nil {
+		return nil, err
+	}
+	m, err := c.lerVersao(ctx, b, k, vid)
+	if errors.Is(err, errNaoExiste) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	if cond != nil {
+		if err := cond(m); err != nil {
+			return nil, err
+		}
+	}
+	morta := &Meta{B: bVersoes, K: chaveVersao(b, k, vid), V: versaoTroca(m.V), Vid: vid, Seq: m.seq(), Del: true, Mod: time.Now().UnixMilli()}
+	ehVigente := vig.vivo() && vig.versaoS3() == vid
+	if c.unico() {
+		if !ehVigente {
+			return m, c.arm.confirmar(morta)
+		}
+		ant, err := c.versaoMaisNova(ctx, b, k, vid, vig.seq())
 		if err != nil {
 			return nil, err
 		}
-		m, err := c.lerVersao(ctx, b, k, vid)
-		if errors.Is(err, errNaoExiste) {
-			return apagada, nil
-		} else if err != nil {
-			return nil, err
-		}
-		if apagada != nil && m.seq() > apagada.seq() {
-			return apagada, nil // é outra "null", gravada depois
-		}
-		if cond != nil {
-			if err := cond(m); err != nil {
-				return nil, err
-			}
-		}
-		// Primeiro a anterior volta a ser a vigente, só depois esta some: uma
-		// queda no meio não deixa o objeto sem conteúdo.
-		if vig.vivo() && vig.versaoS3() == vid {
-			if err := c.voltarAnterior(ctx, vig); err != nil {
-				return nil, err
-			}
-		}
-		morta := &Meta{B: bVersoes, K: chaveVersao(b, k, vid), V: versaoTroca(m.V), Vid: vid, Seq: m.seq(), Del: true, Mod: time.Now().UnixMilli()}
-		if err := c.espalhar(ctx, morta, c.donos(b, k)); err != nil {
-			return nil, err
-		}
-		apagada = m
-		if c.unico() {
-			return apagada, nil
-		}
-		// Em cluster, confere de novo: outro servidor pode ter gravado no meio.
+		// Na mesma transação: não há queda que deixe só metade feita.
+		return m, c.arm.confirmar(novoVigente(b, k, ant, versaoTroca(vig.V)), morta)
 	}
-	return nil, errQuorum
+	// Primeiro a anterior volta a ser a vigente, só depois esta some: uma
+	// queda no meio não deixa o objeto sem conteúdo.
+	if ehVigente {
+		if err := c.voltarAnterior(ctx, vig); err != nil {
+			return nil, err
+		}
+	}
+	if err := c.espalhar(ctx, morta, c.donos(b, k)); err != nil {
+		return nil, err
+	}
+	// Outro servidor pode ter posto esta versão como vigente no meio do
+	// caminho. Se o vigente está de pé, basta: quem grava uma versão mais nova
+	// confere, depois de gravar, se ela ficou como vigente.
+	if vig, err = c.registro(ctx, b, k); err != nil {
+		return nil, err
+	}
+	if vig.vivo() {
+		morto, err := c.vigenteMorto(ctx, vig)
+		if err != nil {
+			return nil, err
+		}
+		if !morto {
+			return m, nil
+		}
+	}
+	return m, c.acertarVigente(ctx, b, k, morta.V)
 }
 
-// voltarAnterior põe como vigente a versão mais nova depois de vig, ou uma
-// exclusão, se não houver outra.
+// novoVigente monta o registro do objeto a partir de uma versão, ou uma
+// exclusão, se não sobrou nenhuma.
+func novoVigente(b, k string, de *Meta, v string) *Meta {
+	if de == nil {
+		return &Meta{B: b, K: k, V: v, Del: true, Mod: time.Now().UnixMilli()}
+	}
+	m := de.comoObjeto()
+	m.V, m.VCop = v, de.V
+	return m
+}
+
+// voltarAnterior põe como vigente a versão mais nova depois de vig.
 func (c *Cluster) voltarAnterior(ctx context.Context, vig *Meta) error {
 	fora, v := vig.versaoS3(), vig.V
 	var err error
 	for range 10 {
 		var ant *Meta
-		if ant, err = c.versaoMaisNova(ctx, vig.B, vig.K, fora); err != nil {
+		if ant, err = c.versaoMaisNova(ctx, vig.B, vig.K, fora, vig.seq()); err != nil {
 			return err
 		}
 		v = versaoTroca(v)
-		novo := &Meta{B: vig.B, K: vig.K, V: v, Del: true, Mod: time.Now().UnixMilli()}
-		if ant != nil {
-			novo = ant.comoObjeto()
-			novo.V, novo.VCop = v, ant.V
-		}
-		err = c.espalhar(ctx, novo, c.donos(vig.B, vig.K))
-		if c.unico() {
-			return err
-		}
+		err = c.espalhar(ctx, novoVigente(vig.B, vig.K, ant, v), c.donos(vig.B, vig.K))
 		// A anterior pode ter sido apagada ou ajustada enquanto voltava.
-		conf, e := c.versaoMaisNova(ctx, vig.B, vig.K, fora)
+		conf, e := c.versaoMaisNova(ctx, vig.B, vig.K, fora, vig.seq())
 		if e != nil {
 			return e
 		}
@@ -331,10 +352,118 @@ func (c *Cluster) voltarAnterior(ctx context.Context, vig *Meta) error {
 	return err
 }
 
-// versaoMaisNova devolve o registro em _versoes da versão mais nova, sem contar "fora".
-func (c *Cluster) versaoMaisNova(ctx context.Context, b, k, fora string) (*Meta, error) {
+// vigenteMorto diz se o vigente é de uma versão que já foi apagada de vez.
+func (c *Cluster) vigenteMorto(ctx context.Context, vig *Meta) (bool, error) {
+	if vig.Vid == "" {
+		return false, nil
+	}
+	x, err := c.registro(ctx, bVersoes, chaveVersao(vig.B, vig.K, vig.Vid))
+	return x != nil && x.Del && vig.seq() <= x.Seq, err
+}
+
+// acertarVigente faz o vigente ser a versão viva mais nova (um marcador
+// também é uma versão). Só mexe se ele faltar, for mais velho que ela ou for de
+// uma versão apagada. piso é a maior V que quem chama conhece: a do acerto
+// passa dela, mas perde de qualquer gravação nova.
+func (c *Cluster) acertarVigente(ctx context.Context, b, k, piso string) error {
+	ctx = context.WithoutCancel(ctx)
+	var ult error
+	for tent := range 10 {
+		if tent > 0 && ult != nil {
+			time.Sleep(time.Duration(tent) * 10 * time.Millisecond)
+		}
+		// Esta ordem importa: uma gravação que chegue entre as duas leituras
+		// tem V maior e recusa o acerto.
+		vig, err := c.registro(ctx, b, k)
+		if err != nil {
+			return err
+		}
+		topo, err := c.versaoMaisNova(ctx, b, k, "", 0)
+		if err != nil {
+			return err
+		}
+		if vig != nil {
+			piso = max(piso, vig.V)
+		}
+		if vig.vivo() {
+			if topo == nil || topo.seq() <= vig.seq() {
+				if morto, err := c.vigenteMorto(ctx, vig); err != nil || !morto {
+					return err
+				}
+			}
+		} else if topo == nil {
+			return nil
+		}
+		if topo != nil {
+			piso = max(piso, topo.V)
+		}
+		piso = versaoTroca(piso)
+		ult = c.espalhar(ctx, novoVigente(b, k, topo, piso), c.donos(b, k))
+	}
+	if ult == nil {
+		ult = errQuorum
+	}
+	return ult
+}
+
+// conferente acha, no índice deste servidor, objetos cujo vigente não é a
+// versão mais nova: sobra de uma queda no meio de uma troca. Recebe os
+// registros em ordem e só consulta os outros servidores se algo divergir.
+type conferente struct {
+	c      *Cluster
+	ctx    context.Context
+	b, k   string
+	topo   *Meta
+	falhou bool
+}
+
+func (f *conferente) ver(ms []*Meta) error {
+	for _, m := range ms {
+		if m.B != bVersoes {
+			continue
+		}
+		if b, k := origem(m.B, m.K); b != f.b || k != f.k {
+			if err := f.fechar(); err != nil {
+				return err
+			}
+			f.b, f.k = b, k
+		}
+		if !m.Del && (f.topo == nil || m.seq() > f.topo.seq()) {
+			f.topo = m
+		}
+	}
+	return nil
+}
+
+func (f *conferente) fechar() error {
+	b, k, topo := f.b, f.k, f.topo
+	f.b, f.k, f.topo = "", "", nil
+	if b == "" {
+		return nil
+	}
+	vig, err := f.c.arm.meta(b, k)
+	if err != nil {
+		return err
+	}
+	if topo == nil && (!vig.vivo() || vig.Vid == "") || topo != nil && vig.vivo() && vig.seq() >= topo.seq() {
+		return nil
+	}
+	if err := f.c.acertarVigente(f.ctx, b, k, ""); err != nil {
+		f.falhou = true
+		slog.Warn("vigente não acertado", "balde", b, "objeto", k, "erro", err)
+	}
+	return nil
+}
+
+// versaoMaisNova devolve o registro em _versoes da versão viva mais nova, sem
+// contar "fora". Com ate diferente de zero, não procura versões mais novas que ela.
+func (c *Cluster) versaoMaisNova(ctx context.Context, b, k, fora string, ate int64) (*Meta, error) {
 	var r *Meta
-	err := c.listar(ctx, bVersoes, chaveVersao(b, k, ""), "", func(m *Meta) (string, bool) {
+	grupo, desde := chaveVersao(b, k, ""), ""
+	if ate != 0 {
+		desde = grupo + inicioVid(ate)
+	}
+	err := c.listarPag(ctx, bVersoes, grupo, desde, 4, func(m *Meta) (string, bool) {
 		if m.Vid == fora || m.Vid == vidNulo {
 			return "", false
 		}
@@ -345,7 +474,7 @@ func (c *Cluster) versaoMaisNova(ctx context.Context, b, k, fora string) (*Meta,
 		return r, err
 	}
 	// A "null" não segue a ordem dos nomes: compara à parte.
-	n, err := c.registro(ctx, bVersoes, chaveVersao(b, k, vidNulo))
+	n, err := c.registro(ctx, bVersoes, grupo+vidNulo)
 	if err != nil {
 		return nil, err
 	}
@@ -423,7 +552,7 @@ func (c *Cluster) listarVersoes(ctx context.Context, balde, prefixo, delim, deCh
 			vers.pular(chaveVersao(balde, deChave, deVid) + "\x00")
 		} else if n, err := c.lerVersao(ctx, balde, deChave, vidNulo); err == nil {
 			retoma, seq = true, n.seq()
-			vers.pular(chaveVersao(balde, deChave, fmt.Sprintf("%016x", ^uint64(seq))))
+			vers.pular(chaveVersao(balde, deChave, inicioVid(seq)))
 		} else if !errors.Is(err, errNaoExiste) {
 			return err
 		} // a "null" foi apagada entre as páginas: melhor repetir a chave do que omitir versões
@@ -658,6 +787,12 @@ func (s *Servidor) gravarVersionamento(w http.ResponseWriter, r *http.Request, n
 		// Os outros servidores lembram a configuração por alguns segundos. Só
 		// responde quando já vale em todos: quem recebeu o OK pode sobrescrever.
 		time.Sleep(s.baldes.ttl + time.Second)
+		if bd, err = s.lerBalde(ctx, nome); err != nil {
+			return err
+		}
+		if bd.Versoes != x.Status {
+			return &Erro{"OperationAborted", "Outra pessoa mudou o versionamento deste balde ao mesmo tempo. Confira e tente de novo.", 409}
+		}
 	}
 	w.WriteHeader(200)
 	return nil

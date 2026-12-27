@@ -203,7 +203,9 @@ func (s *Servidor) falhar(w *resposta, r *http.Request, id string, err error) {
 	e := paraErro(err)
 	h := w.Header()
 	for _, k := range []string{"Content-Length", "Etag", "Last-Modified", "Content-Encoding", "Cache-Control", "Content-Disposition", "Accept-Ranges"} {
-		h.Del(k)
+		if k != "Last-Modified" || e != eMarcador {
+			h.Del(k)
+		}
 	}
 	if r.Method == "HEAD" {
 		w.WriteHeader(e.Status)
@@ -419,11 +421,12 @@ func (s *Servidor) criarBaldeNome(ctx context.Context, nome string) error {
 	if !nomeBaldeOK(nome) {
 		return eNomeBalde
 	}
-	return s.c.gravarRegistro(ctx, bBaldes, nome, Balde{Criado: time.Now().UnixMilli()}, func(m *Meta) error {
+	return s.c.mudarRegistro(ctx, bBaldes, nome, func(m *Meta) (*Meta, error) {
 		if m != nil {
-			return eBaldeExiste
+			return nil, eBaldeExiste
 		}
-		return nil
+		d, err := json.Marshal(Balde{Criado: time.Now().UnixMilli()})
+		return &Meta{Dados: d}, err
 	})
 }
 
@@ -445,15 +448,21 @@ func (s *Servidor) criarBalde(w http.ResponseWriter, r *http.Request, nome strin
 	return nil
 }
 
+// mudarBalde muda a configuração de um balde. f pode ser chamada mais de uma
+// vez, se outra mudança chegar junto: não deve ter efeito fora do balde recebido.
 func (s *Servidor) mudarBalde(ctx context.Context, nome string, f func(*Balde), w http.ResponseWriter, status int) error {
-	s.baldes.tirar(nome)
-	b, err := s.balde(ctx, nome)
-	if err != nil {
-		return err
-	}
-	novo := *b
-	f(&novo)
-	err = s.c.gravarRegistro(ctx, bBaldes, nome, novo, nil)
+	err := s.c.mudarRegistro(ctx, bBaldes, nome, func(m *Meta) (*Meta, error) {
+		if m == nil {
+			return nil, eSemBalde
+		}
+		var b Balde
+		if err := json.Unmarshal(m.Dados, &b); err != nil {
+			return nil, err
+		}
+		f(&b)
+		d, err := json.Marshal(b)
+		return &Meta{Dados: d}, err
+	})
 	s.baldes.tirar(nome)
 	if err == nil && w != nil {
 		w.WriteHeader(status)
@@ -477,7 +486,12 @@ func (s *Servidor) removerBalde(ctx context.Context, nome string) error {
 	if !vazio {
 		return eBaldeCheio
 	}
-	err := s.c.apagar(ctx, bBaldes, nome)
+	err := s.c.mudarRegistro(ctx, bBaldes, nome, func(m *Meta) (*Meta, error) {
+		if m == nil {
+			return nil, eSemBalde
+		}
+		return &Meta{Del: true}, nil
+	})
 	s.baldes.tirar(nome)
 	return err
 }
@@ -716,45 +730,54 @@ func (s *Servidor) apagarVarios(w http.ResponseWriter, r *http.Request, balde st
 	res.X = xmlnsS3
 	erros := make([]error, len(p.Object))
 	feitos := make([]*Meta, len(p.Object))
-	// Versões da mesma chave vão uma depois da outra: apagar a vigente traz a
-	// anterior de volta, e ao mesmo tempo uma atrapalharia a outra.
+	// Versões da mesma chave vão uma depois da outra, da mais velha à mais
+	// nova: apagar a vigente por último evita trazer de volta, a cada vez, uma
+	// versão que também vai sair.
 	porChave := map[string][]int{}
 	for i, o := range p.Object {
 		porChave[o.Key] = append(porChave[o.Key], i)
 	}
-	vagas := make(chan struct{}, 16)
-	for chave, is := range porChave {
-		vagas <- struct{}{}
-		go func() {
-			defer func() { <-vagas }()
-			for _, i := range is {
-				vid := p.Object[i].VersionId
-				if !nomeObjetoOK(chave) {
-					erros[i] = eNomeObjeto
-				} else if vid != "" && !reVid.MatchString(vid) {
-					erros[i] = eSemVersao
-				} else {
-					feitos[i], erros[i] = s.apagarObjeto(r.Context(), balde, chave, vid)
+	for _, is := range porChave {
+		sort.SliceStable(is, func(i, j int) bool {
+			a, b := p.Object[is[i]].VersionId, p.Object[is[j]].VersionId
+			return a == "" && b != "" || a != "" && b != "" && a > b // as mais novas têm o id menor
+		})
+	}
+	return demorado(w, &Meta{}, func() (any, error) {
+		vagas := make(chan struct{}, 16)
+		for chave, is := range porChave {
+			vagas <- struct{}{}
+			go func() {
+				defer func() { <-vagas }()
+				for _, i := range is {
+					vid := p.Object[i].VersionId
+					if !nomeObjetoOK(chave) {
+						erros[i] = eNomeObjeto
+					} else if vid != "" && !reVid.MatchString(vid) {
+						erros[i] = eSemVersao
+					} else {
+						feitos[i], erros[i] = s.apagarObjeto(r.Context(), balde, chave, vid)
+					}
 				}
-			}
-		}()
-	}
-	for range cap(vagas) {
-		vagas <- struct{}{}
-	}
-	for i, o := range p.Object {
-		if erros[i] != nil {
-			e := paraErro(erros[i])
-			res.Error = append(res.Error, xe{o.Key, o.VersionId, e.Cod, e.Msg})
-		} else if !p.Quiet {
-			d := xk{Key: o.Key, VersionId: o.VersionId}
-			if m := feitos[i]; m != nil && m.Marca {
-				d.DeleteMarker, d.DeleteMarkerVersionId = true, m.versaoS3()
-			}
-			res.Deleted = append(res.Deleted, d)
+			}()
 		}
-	}
-	return escreverXML(w, 200, res)
+		for range cap(vagas) {
+			vagas <- struct{}{}
+		}
+		for i, o := range p.Object {
+			if erros[i] != nil {
+				e := paraErro(erros[i])
+				res.Error = append(res.Error, xe{o.Key, o.VersionId, e.Cod, e.Msg})
+			} else if !p.Quiet {
+				d := xk{Key: o.Key, VersionId: o.VersionId}
+				if m := feitos[i]; m != nil && m.Marca {
+					d.DeleteMarker, d.DeleteMarkerVersionId = true, m.versaoS3()
+				}
+				res.Deleted = append(res.Deleted, d)
+			}
+		}
+		return res, nil
+	})
 }
 
 // ---------- CORS ----------
@@ -1077,6 +1100,10 @@ func (s *Servidor) baixar(w http.ResponseWriter, r *http.Request, balde, chave s
 			}
 			if m != nil {
 				porVersao(w, m)
+			}
+			if errors.Is(err, eMarcador) {
+				w.Header().Set("Allow", "DELETE")
+				w.Header().Set("Last-Modified", m.hora().Format(http.TimeFormat))
 			}
 			return err
 		}

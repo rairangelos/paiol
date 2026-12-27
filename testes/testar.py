@@ -259,6 +259,8 @@ def versoes(s, base):
     certo(r["DeleteMarker"] is True and erro(lambda: le("a"), "NoSuchKey") and le("a", VersionId=v2) == b"dois" and [c["Key"] for c in s.list_objects_v2(Bucket=B)["Contents"]] == ["b"], "apagar cria marcador e some da lista")
     st, _, hd = http(s.generate_presigned_url("get_object", Params={"Bucket": B, "Key": "a"}))
     certo(st == 404 and hd["x-amz-delete-marker"] == "true" and hd["x-amz-version-id"] == mk, "404 informa o marcador")
+    st, _, hd = http(s.generate_presigned_url("get_object", Params={"Bucket": B, "Key": "a", "VersionId": mk}))
+    certo(st == 405 and hd["Allow"] == "DELETE" and hd["Last-Modified"] and hd["x-amz-delete-marker"] == "true", "405 do marcador traz Allow e Last-Modified")
     certo(erro(lambda: le("a", VersionId=mk), "MethodNotAllowed") and erro(lambda: s.head_object(Bucket=B, Key="a", VersionId=mk), "405"), "ler um marcador dá 405")
     certo(ids(s, B) == sorted([("a", mk, True, True), ("a", v2, False, False), ("a", v1, False, False), ("a", "null", False, False), ("b", "null", True, False)]), "listar versões")
     for tam in (1, 2, 3): certo(ids(s, B, PaginationConfig={"PageSize": tam}) == ids(s, B), f"listar versões em páginas de {tam}")
@@ -322,7 +324,10 @@ def versoes_cluster(cs, n):
     for k in ks: cs[0].put_object(Bucket=B, Key=k, Body=b"antigo " + k.encode())
     liga = lambda: cs[0].put_bucket_versioning(Bucket=B, VersioningConfiguration={"Status": "Enabled"})
     certo(erro(liga, "ServiceUnavailable"), "ligar o versionamento exige todos os servidores no ar")
-    ligar(3, n); time.sleep(3.5); liga()
+    ligar(3, n); time.sleep(3.5)
+    cors = lambda: cs[2].put_bucket_cors(Bucket=B, CORSConfiguration={"CORSRules": [{"AllowedOrigins": ["https://a.br"], "AllowedMethods": ["PUT"]}]})
+    ts = [threading.Thread(target=f) for f in (liga, cors)]; [t.start() for t in ts]; [t.join() for t in ts]
+    certo(cs[1].get_bucket_versioning(Bucket=B)["Status"] == "Enabled" and cs[1].get_bucket_cors(Bucket=B)["CORSRules"], "cluster: duas mudanças do balde ao mesmo tempo, e as duas valem")
     v = {k: [cs[j].put_object(Bucket=B, Key=k, Body=f"{k} {j}".encode())["VersionId"] for j in range(4)] for k in ks}
     certo(all(le(c, k) == f"{k} 3".encode() and le(c, k, VersionId="null") == b"antigo " + k.encode() for c in cs for k in ks), "cluster: ligar vale em todos os servidores, e nada antigo se perde")
     matar(2, n)

@@ -13,6 +13,7 @@ import (
 	"hash/fnv"
 	"io"
 	"log/slog"
+	"math/rand"
 	"net"
 	"net/http"
 	"net/url"
@@ -395,6 +396,22 @@ func (c *Cluster) manipuladorInterno() http.Handler {
 				err = c.arm.confirmar(m)
 			}
 			responder(true, err)
+		case r.URL.Path == "/i/prometer" && r.Method == "POST":
+			var p pedidoPromessa
+			err := lerCorpo(&p)
+			var x respPromessa
+			if err == nil {
+				x, err = c.arm.prometer(p.B, p.K, p.V)
+			}
+			responder(x, err)
+		case r.URL.Path == "/i/aceitar" && r.Method == "POST":
+			m := &Meta{}
+			err := lerCorpo(m)
+			var x respPromessa
+			if err == nil {
+				x, err = c.arm.aceitar(m)
+			}
+			responder(x, err)
 		case r.URL.Path == "/i/estado":
 			responder(c.estadoLocal(), nil)
 		default:
@@ -534,7 +551,19 @@ func (c *Cluster) publicar(ctx context.Context, m *Meta, nos []*No, cond func(*M
 			return err
 		}
 	}
-	return c.espalhar(ctx, m, nos)
+	if err := c.espalhar(ctx, m, nos); err != nil || est == "" || c.unico() {
+		return err
+	}
+	// Quem passou na frente pode ter sido apagado de vez no meio-tempo. Quem
+	// apagou não viu esta versão; então é aqui que ela vira a vigente.
+	vig, err := c.registro(ctx, m.B, m.K)
+	if err != nil {
+		return err
+	}
+	if !vig.vivo() || vig.seq() < m.seq() {
+		return c.acertarVigente(ctx, m.B, m.K, m.V)
+	}
+	return nil
 }
 
 // espalhar confirma o registro nos servidores dados e exige a maioria.
@@ -565,7 +594,143 @@ func (c *Cluster) espalhar(ctx context.Context, m *Meta, nos []*No) error {
 	return nil
 }
 
-// gravarRegistro grava um item sem conteúdo (balde, chave, envio...).
+type pedidoPromessa struct {
+	B string `json:"b"`
+	K string `json:"k"`
+	V string `json:"v"`
+}
+
+// mudarRegistro troca um registro por outro que depende dele, sem perder
+// mudanças simultâneas. f recebe o atual (nil se não houver) e devolve o novo;
+// pode ser chamada mais de uma vez.
+//
+// Em cluster, comparar a V lida na hora de gravar não bastaria: uma gravação
+// aceita por um servidor só, com V maior, esconderia da próxima leitura outra
+// já aceita pela maioria. Por isso são duas fases (Paxos, com a V como número
+// da rodada): a maioria promete não aceitar rodadas menores e conta o que já
+// tem; só então o valor novo, feito a partir do mais recente, é gravado. Duas
+// maiorias sempre têm um servidor em comum, que recusa quem perdeu a vez.
+//
+// Todas as mudanças do registro precisam passar por aqui.
+func (c *Cluster) mudarRegistro(ctx context.Context, b, k string, f func(vig *Meta) (*Meta, error)) error {
+	ctx = context.WithoutCancel(ctx)
+	mudar := func(ant *Meta, v string) (*Meta, error) {
+		vig := ant
+		if !vig.vivo() {
+			vig = nil
+		}
+		m, err := f(vig)
+		if err == nil {
+			m.B, m.K, m.V, m.Mod = b, k, v, time.Now().UnixMilli()
+		}
+		return m, err
+	}
+	if c.unico() {
+		t := c.trava(b, k)
+		t.Lock()
+		defer t.Unlock()
+		ant, err := c.arm.meta(b, k)
+		if err != nil {
+			return err
+		}
+		m, err := mudar(ant, proximaVersao(ant))
+		if err != nil {
+			return err
+		}
+		return c.arm.confirmar(m)
+	}
+	ordem := c.ordem(b, k)
+	donos := ordem[:c.copias]
+	maior := ""
+	// rodada consulta os donos e diz quantos aceitaram.
+	rodada := func(caminho string, envia any, local func() (respPromessa, error)) (ant *Meta, ok int, err error) {
+		type res struct {
+			r   respPromessa
+			err error
+		}
+		ch := make(chan res, len(donos))
+		for _, n := range donos {
+			go func() {
+				var x res
+				if n.local {
+					x.r, x.err = local()
+				} else {
+					x.err = c.pedirJSON(ctx, n, "POST", caminho, nil, envia, &x.r)
+				}
+				ch <- x
+			}()
+		}
+		responderam, velhos := 0, 0
+		for range donos {
+			x := <-ch
+			var re *erroRemoto
+			if errors.As(x.err, &re) && re.status == 404 {
+				velhos++
+			}
+			if x.err != nil {
+				continue
+			}
+			responderam++
+			maior = max(maior, x.r.V)
+			if x.r.OK {
+				ok++
+				ant = maisNovo(ant, x.r.M)
+			}
+		}
+		if ok < len(donos) {
+			c.pedirReparo()
+		}
+		if responderam < c.escrita() {
+			if velhos > 0 {
+				return nil, 0, &Erro{"ServiceUnavailable", "Há servidores com uma versão antiga do Paiol. Atualize todos antes de mudar baldes.", 503}
+			}
+			return nil, 0, errQuorum
+		}
+		return ant, ok, nil
+	}
+	minhas := map[string]bool{}
+	for tent := range 25 {
+		if tent > 0 { // quem perde espera um tempo ao acaso, para não perderem todos de novo
+			time.Sleep(time.Duration(rand.Int63n(int64(min(10<<tent, 400)) * int64(time.Millisecond))))
+		}
+		v := proximaVersao(&Meta{V: maior})
+		ant, ok, err := rodada("/i/prometer", pedidoPromessa{b, k, v}, func() (respPromessa, error) { return c.arm.prometer(b, k, v) })
+		if err != nil {
+			return err
+		}
+		if ok < c.escrita() {
+			continue
+		}
+		// Logo após mudar a lista de servidores, o mais novo pode estar em um dono antigo.
+		for _, n := range ordem[c.copias:] {
+			if m, err := c.noMeta(ctx, n, b, k); err == nil {
+				ant = maisNovo(ant, m)
+			}
+		}
+		if ant != nil && ant.V >= v {
+			maior = max(maior, ant.V)
+			continue
+		}
+		var m *Meta
+		if ant != nil && minhas[ant.V] {
+			// Uma tentativa anterior entrou, mas a resposta se perdeu: é só completar.
+			x := *ant
+			m, x.V = &x, v
+		} else if m, err = mudar(ant, v); err != nil {
+			return err
+		}
+		minhas[v] = true
+		if _, ok, err = rodada("/i/aceitar", m, func() (respPromessa, error) { return c.arm.aceitar(m) }); err != nil {
+			return err
+		}
+		if ok >= c.escrita() {
+			return nil
+		}
+	}
+	return errQuorum
+}
+
+// gravarRegistro grava um item sem conteúdo (chave, envio...).
 func (c *Cluster) gravarRegistro(ctx context.Context, b, k string, dados any, cond func(*Meta) error) error {
 	d, err := json.Marshal(dados)
 	if err != nil {
@@ -893,8 +1058,12 @@ func (l *leitor) Close() error {
 // listar junta as listas de todos os servidores e chama f em ordem, só para
 // itens vigentes. f devolve de onde continuar ("" = próximo item) e se deve parar.
 func (c *Cluster) listar(ctx context.Context, b, prefixo, desde string, f func(*Meta) (string, bool)) error {
-	const pag = 1000
-	for {
+	return c.listarPag(ctx, b, prefixo, desde, 1000, f)
+}
+
+// listarPag começa com páginas de "pag" itens e cresce se precisar de mais.
+func (c *Cluster) listarPag(ctx context.Context, b, prefixo, desde string, pag int, f func(*Meta) (string, bool)) error {
+	for ; ; pag = min(pag*4, 1000) {
 		rs := make([]respLista, len(c.nos))
 		es := make([]error, len(c.nos))
 		var wg sync.WaitGroup
@@ -1089,6 +1258,7 @@ func (c *Cluster) entregar(ctx context.Context, n *No, m *Meta) error {
 // Também muda arquivos de lugar quando a lista de servidores muda.
 func (c *Cluster) reparar(ctx context.Context) (enviados int, completo bool) {
 	completo = true
+	conf := &conferente{c: c, ctx: ctx}
 	err := c.arm.percorrer(500, func(ms []*Meta) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -1146,13 +1316,16 @@ func (c *Cluster) reparar(ctx context.Context) (enviados int, completo bool) {
 				c.arm.descartar(m.B, m.K, m.V)
 			}
 		}
-		return nil
+		return conf.ver(ms)
 	})
+	if err == nil {
+		err = conf.fechar()
+	}
 	if err != nil {
 		slog.Warn("reparo interrompido", "erro", err)
 		return enviados, false
 	}
-	if completo {
+	if completo = completo && !conf.falhou; completo {
 		c.ultReparo.Store(time.Now().UnixMilli())
 	}
 	return

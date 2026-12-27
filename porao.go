@@ -150,6 +150,9 @@ func (a *Armazem) friosCache() (n, bytes int64) {
 // trocarCopia remove do porão uma cópia danificada que acaba de ser refeita
 // no disco rápido.
 func (a *Armazem) trocarCopia(id string) {
+	trava := a.travaBlob(id)
+	trava.Lock()
+	defer trava.Unlock()
 	if p, frio, err := a.achar(id); a.p.dir == "" || err != nil || frio || p == "" {
 		return
 	}
@@ -351,6 +354,10 @@ func (a *Armazem) mover(id string, descer bool) (movido bool, err error) {
 	if hex.EncodeToString(h.Sum(nil)) != m.Sha {
 		return false, errCorrompido
 	}
+	// Daqui ao fim, o conteúdo não pode ser adotado nem apagado por outro.
+	trava := a.travaBlob(id)
+	trava.Lock()
+	defer trava.Unlock()
 	if err := publicarArquivo(t.Name(), para, dirPara); err != nil {
 		return false, err
 	}

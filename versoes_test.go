@@ -24,6 +24,8 @@ import (
 type noTeste struct {
 	*Servidor
 	fora atomic.Bool
+	// filtro, se houver, atende o pedido interno no lugar do servidor quando devolve true.
+	filtro atomic.Pointer[func(w http.ResponseWriter, r *http.Request) bool]
 }
 
 // subirTeste cria n servidores de verdade, em pastas temporárias, com o balde "bal".
@@ -38,6 +40,9 @@ func subirTeste(t *testing.T, n, copias int) []*noTeste {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if nos[i].fora.Load() {
 					http.Error(w, "fora do ar", 500)
+					return
+				}
+				if f := nos[i].filtro.Load(); f != nil && (*f)(w, r) {
 					return
 				}
 				nos[i].c.manipuladorInterno().ServeHTTP(w, r)
