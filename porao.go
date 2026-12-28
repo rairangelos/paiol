@@ -150,6 +150,9 @@ func (a *Armazem) friosCache() (n, bytes int64) {
 // trocarCopia remove do porão uma cópia danificada que acaba de ser refeita
 // no disco rápido.
 func (a *Armazem) trocarCopia(id string) {
+	trava := a.travaBlob(id)
+	trava.Lock()
+	defer trava.Unlock()
 	if p, frio, err := a.achar(id); a.p.dir == "" || err != nil || frio || p == "" {
 		return
 	}
@@ -351,6 +354,10 @@ func (a *Armazem) mover(id string, descer bool) (movido bool, err error) {
 	if hex.EncodeToString(h.Sum(nil)) != m.Sha {
 		return false, errCorrompido
 	}
+	// Daqui ao fim, o conteúdo não pode ser adotado nem apagado por outro.
+	trava := a.travaBlob(id)
+	trava.Lock()
+	defer trava.Unlock()
 	if err := publicarArquivo(t.Name(), para, dirPara); err != nil {
 		return false, err
 	}
@@ -449,7 +456,8 @@ func (s *Servidor) descerParados(ctx context.Context) (n int, bytes int64, err e
 			if m.Blob == "" || m.Tam < a.p.min {
 				continue
 			}
-			dias := s.diasPorao(ctx, m.B)
+			b, k := origem(m.B, m.K)
+			dias := s.diasPorao(ctx, b)
 			if dias == 0 || dias > 0 && time.Since(a.ultimoUso(m)) < time.Duration(dias*24*float64(time.Hour)) {
 				continue
 			}
@@ -463,7 +471,7 @@ func (s *Servidor) descerParados(ctx context.Context) (n int, bytes int64, err e
 				return errors.New("o disco do porão está cheio")
 			}
 			if e != nil && !errors.Is(e, errOcupado) {
-				slog.Warn("arquivo não desceu ao porão", "balde", m.B, "objeto", m.K, "erro", e)
+				slog.Warn("arquivo não desceu ao porão", "balde", b, "objeto", k, "erro", e)
 			}
 			if ok {
 				n++
@@ -531,7 +539,11 @@ func (s *Servidor) rotinaPorao(ctx context.Context) {
 				for i := 0; i < 60 && a.p.lendo.Load() > 0 && ctx.Err() == nil; i++ {
 					time.Sleep(time.Second) // espera o HD ficar livre, até um minuto
 				}
-				if m, err := a.donoDoBlob(p.id); err != nil || m == nil || s.diasPorao(ctx, m.B) == poraoSempre {
+				m, err := a.donoDoBlob(p.id)
+				if err != nil || m == nil {
+					continue
+				}
+				if b, _ := origem(m.B, m.K); s.diasPorao(ctx, b) == poraoSempre {
 					continue
 				}
 				if _, err := a.mover(p.id, false); err != nil && !errors.Is(err, errOcupado) && !errors.Is(err, errSemEspaco) {

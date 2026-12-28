@@ -38,6 +38,8 @@ var (
 	eSemEnvio               = &Erro{"NoSuchUpload", "Este envio em partes não existe.", 404}
 	eSemBalde               = &Erro{"NoSuchBucket", "Este balde não existe.", 404}
 	eSemObjeto              = &Erro{"NoSuchKey", "Este objeto não existe.", 404}
+	eSemVersao              = &Erro{"NoSuchVersion", "Esta versão não existe.", 404}
+	eMarcador               = &Erro{"MethodNotAllowed", "Esta versão é um marcador de exclusão: não tem conteúdo.", 405}
 	eNomeBalde              = &Erro{"InvalidBucketName", "Nome de balde inválido.", 400}
 	eBaldeExiste            = &Erro{"BucketAlreadyOwnedByYou", "Este balde já existe.", 409}
 	eBaldeCheio             = &Erro{"BucketNotEmpty", "O balde não está vazio.", 409}
@@ -48,6 +50,7 @@ var (
 	eNaoImplementado        = &Erro{"NotImplemented", "O Paiol ainda não oferece este recurso.", 501}
 	eOcupado                = &Erro{"SlowDown", "Muitos pedidos ao mesmo tempo. Tente de novo.", 503}
 	eIndisponivel           = &Erro{"ServiceUnavailable", "Servidores insuficientes no ar. Tente de novo.", 503}
+	eMudanca                = &Erro{"ServiceUnavailable", "Há um servidor fora do ar, ou com outra lista de servidores, e a mudança ou atualização dos servidores ainda não terminou: a resposta poderia sair incompleta. Traga o servidor de volta. Só se ele não for voltar, tire-o da lista em todos os outros. Acompanhe com: paiol estado", 503}
 	eDisco                  = &Erro{"InsufficientStorage", "Não há espaço em disco.", 507}
 	eInterno                = &Erro{"InternalError", "Erro interno.", 500}
 
@@ -64,6 +67,8 @@ func paraErro(err error) *Erro {
 		return eGrande
 	case errors.Is(err, errSemEspaco):
 		return eDisco
+	case errors.Is(err, errMudanca):
+		return eMudanca
 	case errors.Is(err, errQuorum):
 		return eIndisponivel
 	case errors.Is(err, errNaoExiste):

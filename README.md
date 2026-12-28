@@ -11,7 +11,7 @@ Armazenamento de arquivos para o seu próprio servidor, compatível com a API do
 
 > **Versão 0.2.** Passa nos testes deste repositório, mas ainda não tem histórico de uso real. Mantenha um backup separado.
 
-**Neste guia:** [O que ele faz](#o-que-ele-faz) · [Instalar](#instalar-em-um-servidor) · [Usar](#usar) · [Comandos](#comandos) · [Porão](#porão-arquivos-parados-em-um-disco-mais-barato) · [Vários servidores](#crescer-para-vários-servidores) · [Segurança](#segurança) · [Backup](#backup) · [Atualizar](#atualizar) · [Resolver problemas](#resolver-problemas) · [Desinstalar](#desinstalar) · [Configuração](#configuração)
+**Neste guia:** [O que ele faz](#o-que-ele-faz) · [Instalar](#instalar-em-um-servidor) · [Usar](#usar) · [Comandos](#comandos) · [Versões](#versões-desfazer-uma-troca-ou-exclusão) · [Porão](#porão-arquivos-parados-em-um-disco-mais-barato) · [Vários servidores](#crescer-para-vários-servidores) · [Segurança](#segurança) · [Backup](#backup) · [Atualizar](#atualizar) · [Resolver problemas](#resolver-problemas) · [Desinstalar](#desinstalar) · [Configuração](#configuração)
 
 ## O que ele faz
 
@@ -25,6 +25,7 @@ Armazenamento de arquivos para o seu próprio servidor, compatível com a API do
 | Envio direto do navegador | regras de CORS por balde |
 | Criptografia | todo conteúdo cifrado no disco (AES-256-GCM) |
 | Conferência | MD5, SHA e CRC no envio; dano no disco é detectado na leitura e numa vistoria semanal |
+| Versões | guarda o que foi sobrescrito ou apagado, para poder voltar atrás (opcional, por balde) |
 | Porão | arquivos parados descem para o HD e voltam ao SSD quando usados (opcional) |
 | Cluster | 3 cópias de cada arquivo, conserto automático quando um servidor volta |
 | HTTPS | certificado automático com Caddy |
@@ -121,7 +122,7 @@ alias paiol='sudo docker compose --project-directory ~/paiol exec paiol /paiol' 
 
 | Comando | O que faz |
 |---|---|
-| `paiol estado` | servidores no ar e espaço em disco |
+| `paiol estado` | servidores no ar, espaço em disco, arquivos sem cópia boa e, em cluster, se a mudança de servidores terminou |
 | `paiol balde criar NOME` | cria um balde |
 | `paiol balde listar` | mostra os baldes e quais são públicos |
 | `paiol balde publico NOME` | qualquer um com o link pode baixar |
@@ -135,6 +136,35 @@ alias paiol='sudo docker compose --project-directory ~/paiol exec paiol /paiol' 
 | `paiol porao agora` | faz a descida já, sem esperar a madrugada |
 | `paiol porao esvaziar` | traz tudo de volta ao SSD, para retirar o HD |
 | `paiol ajuda` | lista os comandos |
+
+## Versões: desfazer uma troca ou exclusão
+
+Opcional, por balde, e desligado de fábrica. Com o versionamento ligado, sobrescrever um arquivo guarda o anterior, e apagar só o esconde. Ligue com a chave de administrador:
+
+```sh
+alias s3api='aws --endpoint-url https://arquivos.exemplo.com.br s3api'
+s3api put-bucket-versioning --bucket fotos --versioning-configuration Status=Enabled
+```
+
+| Para | Comando |
+|---|---|
+| ver as versões | `s3api list-object-versions --bucket fotos --prefix gato.jpg` |
+| baixar uma versão antiga | `s3api get-object --bucket fotos --key gato.jpg --version-id ID gato.jpg` |
+| voltar a uma versão antiga | `s3api copy-object --bucket fotos --key gato.jpg --copy-source "fotos/gato.jpg?versionId=ID"` |
+| recuperar um arquivo apagado | `s3api delete-object --bucket fotos --key gato.jpg --version-id ID`, com o ID do marcador de exclusão (`DeleteMarkers` na lista) |
+| apagar uma versão de vez | o mesmo comando, com o ID da versão |
+| parar de guardar versões novas | `s3api put-bucket-versioning --bucket fotos --versioning-configuration Status=Suspended` |
+
+Bom saber:
+
+- **Cada versão ocupa o espaço de um arquivo inteiro.** Nada é apagado sozinho: remova as versões que não quiser mais.
+- O que já estava no balde não se perde: vira a versão `null`.
+- Depois de ligado, dá para suspender, mas não para desligar. Suspenso, as versões guardadas ficam, e as gravações novas trocam só a versão `null`.
+- Uma chave de `escrita` também pode apagar versões de vez. O versionamento protege de enganos, não de uma chave roubada: mantenha o [backup](#backup).
+- Um balde só pode ser removido depois de apagadas todas as versões e marcadores.
+- Em cluster, ligar exige todos os servidores no ar e atualizados, e leva alguns segundos.
+- **Não volte para uma versão anterior do Paiol depois de ligar:** ela não entende as versões e pode apagar arquivos.
+- Exclusão com segundo fator (`MfaDelete`) não existe aqui e é recusada.
 
 ## Porão: arquivos parados em um disco mais barato
 
@@ -172,11 +202,13 @@ Com 3 ou mais servidores, cada arquivo fica em 3 deles. Um pode cair sem parar l
 2. Em cada um, use `implantar/cluster/docker-compose.yml` e preencha o `.env` como explicado no topo do arquivo.
 3. Distribua o acesso com um balanceador de carga na frente. Qualquer servidor atende qualquer pedido; `/_paiol/saude` responde 200 quando está tudo bem.
 
-**Mais servidores depois:** acrescente o endereço em `PAIOL_SERVIDORES` em todos e reinicie todos juntos. Os arquivos se redistribuem sozinhos. Faça isso com todos no ar e um de cada vez.
+**Mais servidores depois:** acrescente **um servidor por mudança**. Com todos no ar, ponha o endereço dele em `PAIOL_SERVIDORES` em todos, inclusive no novo, e reinicie todos juntos: a lista precisa ser a mesma em todos. Os arquivos se redistribuem sozinhos. Para acrescentar outro, espere `paiol estado` mostrar `Mudança de servidores: terminada`.
 
-**De um servidor para cluster:** o servidor original mantém a pasta de dados e as mesmas chaves; os novos começam vazios.
+**De um servidor para cluster:** o servidor original mantém a pasta de dados e as mesmas chaves; os novos começam vazios. Mantenha o original no ar até `paiol estado` mostrar `Mudança de servidores: terminada`: até lá, só ele tem os arquivos antigos.
 
-**Retirar um servidor:** tire o endereço da lista nos que ficam e reinicie-os. Retire um por vez e espere o reparo terminar (acompanhe `reparo` nos registros) antes do próximo.
+**Enquanto a mudança não termina:** depois de criar o cluster, acrescentar, retirar ou esvaziar um servidor, `paiol estado` mostra `Mudança de servidores: em andamento`. Com todos no ar, tudo funciona. Se um cair, ler e gravar arquivos continua funcionando, mas respondem erro 503, em vez de uma resposta incompleta ou errada: listar; criar, remover ou configurar um balde; e o que depende de saber que um arquivo não existe, como baixar um que só o servidor fora do ar pode ter ou apagar uma versão. Traga o servidor de volta. Tire-o da lista só se ele não for voltar: o que só ele tinha se perde.
+
+**Retirar um servidor:** com todos no ar (se algum esteve fora há pouco, espere 10 minutos, para ele receber o que perdeu), tire o endereço da lista nos que ficam e reinicie-os. Retire um por vez e espere `Mudança de servidores: terminada` em `paiol estado` antes do próximo.
 
 | Servidores | Cópias | Pode cair | Espaço útil |
 |---|---|---|---|
@@ -214,7 +246,14 @@ git pull
 sudo ./instalar.sh
 ```
 
-O instalador já traz suas respostas anteriores: é só confirmar com Enter. Os arquivos ficam no lugar, e o serviço para por alguns segundos. Em cluster, atualize todos os servidores no mesmo momento. Não volte para uma versão anterior depois de usar o Porão: ela não enxerga os arquivos que estão no HD.
+O instalador já traz suas respostas anteriores: é só confirmar com Enter. Os arquivos ficam no lugar, e o serviço para por alguns segundos. Não volte para uma versão anterior depois de usar o Porão, porque ela não enxerga os arquivos que estão no HD, nem depois de ligar o [versionamento](#versões-desfazer-uma-troca-ou-exclusão) em algum balde, porque ela pode apagar versões guardadas.
+
+**Em cluster**, atualize um servidor por vez, sem parar no meio, e espere cada um aparecer no ar em `paiol estado` antes do próximo. Com 3 ou mais servidores, ler e gravar arquivos funciona o tempo todo. Vindo da versão 0.2 ou anterior, até todos estarem atualizados:
+
+- criar, remover ou configurar um balde pode responder erro 503;
+- listar arquivos em um servidor já atualizado responde erro 503 enquanto outro está fora do ar, ou seja, pelos segundos que cada um leva para reiniciar, e até 3 segundos depois.
+
+Depois do último, espere `paiol estado` mostrar `Mudança de servidores: terminada` antes de desligar outro servidor. Com poucos arquivos leva cerca de um minuto; com muitos, o tempo de o reparo conferir todos. Isso acontece uma vez só: nas próximas atualizações, um servidor fora não atrapalha a listagem.
 
 ## Resolver problemas
 
@@ -232,7 +271,8 @@ sudo docker compose logs --tail 50 paiol
 | `RequestTimeTooSkewed` | relógio errado no cliente ou no servidor; ative o NTP |
 | O cliente procura `balde.arquivos.exemplo.com.br` | ligue o modo "path style" no cliente, como nos exemplos de [Usar](#usar) |
 | `InsufficientStorage` | disco cheio; o Paiol reserva 1 GB (`PAIOL_MIN_LIVRE_MB`) |
-| `ServiceUnavailable` | em cluster, há servidores demais fora do ar: `paiol estado` |
+| `ServiceUnavailable` | em cluster, há servidores demais fora do ar, ou um só fora antes de a mudança de servidores terminar: `paiol estado` |
+| `arquivos sem nenhuma cópia boa`, em `paiol estado` | o conteúdo se estragou em todos os servidores que o tinham. Os registros do servidor dessa linha dizem o balde e o nome (`arquivo sem nenhuma cópia boa`). Envie o arquivo de novo ou apague-o; o resto não é afetado. Não retire esse servidor antes. Depois de uma mudança de servidores, baixá-lo pode responder que ele não existe |
 | "PAIOL_CHAVE_MESTRA diferente" | o `.env` não é o original; restaure a sua cópia |
 | "O HD está montado?" | monte o HD do Porão e rode `sudo docker compose up -d` |
 | HTTPS não funciona | confira se o domínio aponta para o servidor, as portas 80 e 443 e `sudo docker compose logs caddy` |
@@ -247,7 +287,7 @@ Isso para o Paiol e **mantém os arquivos**, nas pastas `PAIOL_PASTA_DADOS` e `P
 
 ## O que não tem
 
-Versionamento, regras de expiração (e a API de Lifecycle do S3; o Porão é configurado pela linha de comando), trava de objetos, etiquetas, políticas em JSON, ACL por arquivo, KMS, envio por formulário HTML e painel web. Pedidos desses recursos recebem erro claro (`NotImplemented`), em vez de serem ignorados. Gravação condicional (`If-None-Match`) funciona só com um servidor.
+Regras de expiração (e a API de Lifecycle do S3; o Porão é configurado pela linha de comando), trava de objetos, etiquetas, políticas em JSON, ACL por arquivo, KMS, envio por formulário HTML e painel web. Pedidos desses recursos recebem erro claro (`NotImplemented`), em vez de serem ignorados. Gravação condicional (`If-None-Match`) funciona só com um servidor.
 
 ## Configuração
 
@@ -284,4 +324,4 @@ sudo python3 testes/porao.py ./paiol                    # Porão, com dois disco
 sudo python3 testes/carga.py ./paiol                    # mede o impacto nos usuários
 ```
 
-`s3.go` traz a API; `auth.go`, as assinaturas; `cluster.go`, a replicação; `armazem.go`, o disco; `porao.go`, o Porão; `cripto.go`, a cifra. Dependências em `terceiros/`: [bbolt](https://github.com/etcd-io/bbolt) (MIT) e golang.org/x/sys (BSD).
+`s3.go` traz a API; `auth.go`, as assinaturas; `cluster.go`, a replicação; `armazem.go`, o disco; `versoes.go`, o versionamento; `porao.go`, o Porão; `cripto.go`, a cifra. Dependências em `terceiros/`: [bbolt](https://github.com/etcd-io/bbolt) (MIT) e golang.org/x/sys (BSD).

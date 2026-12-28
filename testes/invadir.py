@@ -148,6 +148,23 @@ try:
     resiste(st(como(ESC, "POST", "/_paiol/admin", adm)) == 403 and st(pedir("POST", "/_paiol/admin", None, adm)) == 403, "administração sem ser administrador")
     resiste(st(pedir("POST", "/_paiol/admin", {**assinar(*RAIZ, "POST", "/_paiol/admin", adm), "X-Forwarded-For": "8.8.8.8"}, adm)) == 403, "administração pela internet, mesmo com a senha certa")
 
+    print("\n== Versões")
+    s.put_bucket_versioning(Bucket="docs", VersioningConfiguration={"Status": "Enabled"})
+    v = s.put_object(Bucket="docs", Key="segredo", Body=b"ULTRASSECRETO")["VersionId"]
+    s.put_bucket_versioning(Bucket="fotos", VersioningConfiguration={"Status": "Enabled"})
+    cfg = b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>"
+    resiste(all(st(como(q, "PUT", "/fotos?versioning", cfg)) == 403 for q in (LER, ESC)), "desligar o versionamento sem ser administrador")
+    resiste(st(como(LER, "DELETE", "/fotos/a?versionId=null")) == 403 and st(como(LER, "POST", "/fotos?delete", b"<Delete><Object><Key>a</Key><VersionId>null</VersionId></Object></Delete>")) == 403, "apagar versão com chave de leitura")
+    resiste(all(st(como(ESC, m, c)) == 403 for m, c in [("GET", f"/docs/segredo?versionId={v}"), ("DELETE", f"/docs/segredo?versionId={v}"), ("GET", "/docs?versions"), ("GET", "/docs?versioning")]), "alcançar versões de outro balde")
+    r = como(ESC, "PUT", "/fotos/roubo", b"", {"X-Amz-Copy-Source": f"/docs/segredo?versionId={v}"})
+    resiste(st(r) == 403 and st(como(ESC, "GET", "/fotos/roubo")) == 404, "copiar versão de outro balde")
+    resiste(all(st(pedir("GET", c)) == 403 for c in ("/publico?versions", "/publico/grande?versionId=null", f"/publico/x?versionId={v}")), "versões de balde público, sem credencial")
+    ruins = [x for x in ("", up.quote("../../docs", safe=""), "%00", "null%00", "a" * 31, "F" * 32, "a" * 5000, up.quote("null\x00docs\x00segredo")) for m in ("GET", "HEAD", "DELETE") if st(como(ESC, m, "/fotos/a?versionId=" + x)) != 400]
+    resiste(not ruins, f"versionId malicioso {ruins[:2]}")
+    ruins = [x for x in ("key-marker=..%2Fdocs&version-id-marker=null", "key-marker=%00", "prefix=%00..", "key-marker=%FF&delimiter=%FF", "key-marker=a%00null") if (lambda r: b"docs</Key>" in r or b"segredo" in r or st(r) not in (200, 400))(como(ESC, "GET", "/fotos?versions&" + x))]
+    resiste(not ruins, f"marcadores maliciosos na lista de versões {ruins[:2]}")
+    resiste(vivo(), "o arquivo atacado continua lá")
+
     print("\n== Injeção")
     c = "/fotos/a?response-content-disposition=" + up.quote("x\r\nSet-Cookie: roubo=1\r\n\r\n<script>")
     r = pedir("GET", link("GET", c))

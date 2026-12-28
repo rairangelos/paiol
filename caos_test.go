@@ -1,0 +1,468 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"math/rand"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// Caos na mudança de servidores: gravações, exclusões, leituras e mudanças de
+// balde enquanto a lista troca, com um servidor falhando. Confere, durante e
+// depois, que nada confirmado se perde nem volta (veja distribuicao.go).
+//
+// A suíte normal dá uma volta por caso, um passo de cada vez e com semente fixa.
+// A longa repete com outras sementes, e também com tudo ao mesmo tempo:
+//
+//	PAIOL_CAOS=40 go test -race -run TestCaos -timeout 2h .
+//	PAIOL_CAOS_SEMENTE=17 repete, um passo de cada vez, uma rodada que falhou
+
+type objCaos struct {
+	k, vid, texto string
+	tentou        bool // alguém já quis apagá-la de vez
+	vezes         int  // quantos
+	apagou        bool // e ouviu que conseguiu
+}
+
+type caos struct {
+	t        *testing.T
+	g        *grupo
+	modo     string
+	nome     string
+	para     []int
+	nos      []*noTeste
+	ruim     int          // posição, em nos, do que falha; -1 = nenhum
+	reinicio sync.RWMutex // quem usa o ruim por dentro o segura no ar
+
+	mu     sync.Mutex
+	objs   []*objCaos
+	marcas map[string]bool            // mudanças de balde confirmadas
+	soltos map[string]map[string]bool // balde sem versões: o que cada chave pode ter
+	velhos map[string]map[string]bool // o que ainda se pode ler no meio da troca, se quem sabia do novo saiu da lista
+}
+
+func copiasDe(l []int) int { return min(3, len(l)) }
+
+func (x *caos) falhou(f string, a ...any) {
+	x.t.Helper()
+	x.t.Errorf(x.nome+": "+f, a...)
+}
+
+// lento falha em parte dos pedidos; às vezes, depois de fazer o que foi pedido.
+func (x *caos) lento(sorte func(int) int) *func(http.ResponseWriter, *http.Request) bool {
+	lig := x.g.ligado[x.para[x.ruim]]
+	f := func(w http.ResponseWriter, r *http.Request) bool {
+		s := sorte(100)
+		if s >= 25 {
+			return false
+		}
+		if c := lig.Load(); s%2 == 0 && r.Method == "POST" && c != nil {
+			c.manipuladorInterno().ServeHTTP(httptest.NewRecorder(), r)
+		}
+		http.Error(w, "lento", 500)
+		return true
+	}
+	return &f
+}
+
+// novoCaos grava o que existe antes da troca e troca a lista.
+func novoCaos(t *testing.T, modo, nome string, de, para []int, r *rand.Rand) *caos {
+	t.Helper()
+	ctx := context.Background()
+	x := &caos{t: t, g: novoGrupo(t, 5), modo: modo, nome: nome, para: para, ruim: -1, marcas: map[string]bool{}, soltos: map[string]map[string]bool{}, velhos: map[string]map[string]bool{}}
+	nos := x.g.ligar(copiasDe(de), de...)
+	if err := errors.Join(nos[0].criarBaldeNome(ctx, "bal"), nos[0].criarBaldeNome(ctx, "solto")); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 6 {
+		k, s := fmt.Sprint("antigo", i), fmt.Sprint("de antes ", i)
+		nos[0].por(t, k, s)
+		x.objs = append(x.objs, &objCaos{k: k, vid: vidNulo, texto: s})
+	}
+	versionar(t, nos, versAtivo)
+	for i := range 16 {
+		k, s := fmt.Sprint("k", i%6), fmt.Sprint("versão ", i)
+		x.objs = append(x.objs, &objCaos{k: k, vid: nos[i%len(nos)].por(t, k, s), texto: s})
+	}
+	for i := range 2 {
+		nos[0].apagar(t, fmt.Sprint("k", i), "")
+	}
+	for i := range 12 {
+		k := fmt.Sprint("s", i)
+		if err := nos[0].c.gravar(ctx, &Meta{B: "solto", K: k}, strings.NewReader(k), int64(len(k)), nil); err != nil {
+			t.Fatal(err)
+		}
+		x.soltos[k] = map[string]bool{k: true}
+	}
+	if len(de) > 1 {
+		assentar(t, nos)
+		if modo != "morto" { // a lista muda antes de o reparo entregar o que um deles perdeu
+			nos[1].fora.Store(true)
+			for i := range 6 {
+				k, s := fmt.Sprint("k", i), fmt.Sprint("às pressas ", i)
+				x.objs = append(x.objs, &objCaos{k: k, vid: nos[0].por(t, k, s), texto: s})
+			}
+			for i := range 4 {
+				k := fmt.Sprint("s", i)
+				x.passoSolto(nos[0], k, "", i%2 == 0)
+				if len(para) < len(de) {
+					x.velhos[k] = map[string]bool{k: true}
+				}
+			}
+			nos[1].fora.Store(false)
+		}
+	}
+	x.nos = x.g.ligar(copiasDe(para), para...)
+	if r.Intn(4) > 0 { // o reparo leva os baldes primeiro, e pode ter parado aí
+		for _, b := range []string{"bal", "solto"} {
+			m := x.nos[0].c.emTodos(ctx, bBaldes, b)
+			for _, n := range x.nos {
+				if err := n.c.arm.confirmar(m); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	switch modo {
+	case "lento", "reinicia":
+		x.ruim = 0
+	case "morto":
+		x.ruim = len(para) - 1
+		x.nos[x.ruim].fora.Store(true)
+	}
+	return x
+}
+
+// passo faz uma operação qualquer em n. dono separa as chaves sem versões: cada
+// uma só é mudada por um de cada vez, para se saber o que ela deve ter.
+func (x *caos) passo(n *noTeste, r *rand.Rand, id string, dono, donos int) {
+	ctx := context.Background()
+	x.mu.Lock()
+	o := x.objs[r.Intn(len(x.objs))]
+	x.mu.Unlock()
+	switch r.Intn(10) {
+	case 0, 1: // apagar uma versão de vez
+		x.mu.Lock()
+		o.tentou = true
+		o.vezes++
+		x.mu.Unlock()
+		m, err := n.apagarObjeto(ctx, "bal", o.k, o.vid)
+		x.mu.Lock()
+		so := o.vezes == 1
+		o.apagou = o.apagou || err == nil
+		x.mu.Unlock()
+		if err == nil && m == nil && so {
+			x.falhou("disse que %s/%s não existe", o.k, o.vid)
+		}
+	case 2, 3:
+		m := &Meta{B: "bal", K: o.k}
+		if n.c.gravar(ctx, m, strings.NewReader(id), int64(len(id)), nil) == nil && m.Vid != "" {
+			x.mu.Lock()
+			x.objs = append(x.objs, &objCaos{k: o.k, vid: m.Vid, texto: id})
+			x.mu.Unlock()
+		}
+	case 4: // só esconde
+		n.apagarObjeto(ctx, "bal", o.k, "")
+	case 5, 6:
+		k := r.Intn(12/donos)*donos + dono
+		x.passoSolto(n, fmt.Sprint("s", k), id, r.Intn(3) == 0)
+	case 7:
+		if n.mudarBalde(ctx, "bal", func(b *Balde) { b.Cors = append(b.Cors, RegraCors{ID: id}) }, nil, 0) == nil {
+			x.mu.Lock()
+			x.marcas[id] = true
+			x.mu.Unlock()
+		}
+	default:
+		x.mu.Lock()
+		antes := o.apagou
+		x.mu.Unlock()
+		s := n.le(o.k, o.vid)
+		x.mu.Lock()
+		tentou := o.tentou
+		x.mu.Unlock()
+		if !tentou && s != o.texto && s != "ServiceUnavailable" || antes && s == o.texto {
+			x.falhou("leu %q em %s/%s, tentou %v, apagou %v", s, o.k, o.vid, tentou, antes)
+		}
+	}
+}
+
+func (x *caos) passoSolto(n *noTeste, k, texto string, apaga bool) {
+	ctx := context.Background()
+	var err error
+	if apaga {
+		texto = ""
+		err = n.c.apagar(ctx, "solto", k)
+	} else {
+		if texto == "" {
+			texto = "outro " + k
+		}
+		err = n.c.gravar(ctx, &Meta{B: "solto", K: k}, strings.NewReader(texto), int64(len(texto)), nil)
+	}
+	x.mu.Lock()
+	if err == nil {
+		x.soltos[k] = map[string]bool{}
+		delete(x.velhos, k)
+	}
+	x.soltos[k][texto] = true
+	x.mu.Unlock()
+	x.conferirSolto(n, k, true)
+}
+
+func (x *caos) conferirSolto(n *noTeste, k string, vale503 bool) {
+	ctx := context.Background()
+	s := ""
+	m, err := n.c.ler(ctx, "solto", k)
+	if err == nil {
+		var l *leitor
+		if l, err = n.c.abrir(ctx, m, 0, m.Tam); err == nil {
+			var b []byte
+			b, err = io.ReadAll(l)
+			l.Close()
+			s = string(b)
+		}
+	}
+	if vale503 && err != nil && !errors.Is(err, errNaoExiste) {
+		return
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if err != nil && !errors.Is(err, errNaoExiste) || !x.soltos[k][s] && !(vale503 && x.velhos[k][s]) {
+		x.falhou("%s tem %q (%v), esperava um de %v", k, s, err, x.soltos[k])
+	}
+}
+
+// reiniciar tira o servidor ruim do ar e o religa, com os mesmos dados.
+func (x *caos) reiniciar(parado func()) {
+	n := x.nos[x.ruim]
+	n.fora.Store(true)
+	x.reinicio.Lock()
+	parado()
+	x.g.religar(x.para[x.ruim])
+	x.reinicio.Unlock()
+	n.fora.Store(false)
+}
+
+// umPorVez sorteia tudo com r: a mesma semente dá os mesmos passos.
+func (x *caos) umPorVez(r *rand.Rand) {
+	ctx := context.Background()
+	if x.modo == "lento" {
+		var mu sync.Mutex
+		s := rand.New(rand.NewSource(r.Int63()))
+		x.nos[x.ruim].filtro.Store(x.lento(func(n int) int { mu.Lock(); defer mu.Unlock(); return s.Intn(n) }))
+	}
+	for i := range 120 {
+		n := x.nos[r.Intn(len(x.nos))]
+		vivo := !n.fora.Load()
+		switch y := r.Intn(12); {
+		case y == 0 && vivo:
+			n.c.reparar(ctx)
+		case y == 1 && vivo:
+			n.c.conferirDistribuicao(ctx)
+		case y == 2 && x.modo == "reinicia":
+			if ruim := x.nos[x.ruim]; !ruim.fora.Load() {
+				ruim.fora.Store(true) // os próximos passos correm sem ele
+			} else {
+				x.reiniciar(func() {})
+			}
+		case vivo:
+			x.passo(n, r, fmt.Sprint("passo ", i), 0, 1)
+		}
+		if x.t.Failed() {
+			return
+		}
+	}
+}
+
+func (x *caos) tudoJunto() {
+	ctx := context.Background()
+	if x.modo == "lento" {
+		x.nos[x.ruim].filtro.Store(x.lento(rand.Intn))
+	}
+	fim := make(chan struct{})
+	var fundo, gente sync.WaitGroup
+	for i, n := range x.nos {
+		if x.modo == "morto" && i == x.ruim {
+			continue
+		}
+		fundo.Add(1)
+		go func() {
+			defer fundo.Done()
+			for {
+				select {
+				case <-fim:
+					return
+				case <-time.After(time.Duration(rand.Intn(15)) * time.Millisecond):
+				}
+				x.reinicio.RLock()
+				n.c.reparar(ctx)
+				x.reinicio.RUnlock()
+			}
+		}()
+	}
+	if x.modo == "reinicia" {
+		fundo.Add(1)
+		go func() {
+			defer fundo.Done()
+			for range 4 {
+				time.Sleep(time.Duration(rand.Intn(40)) * time.Millisecond)
+				x.reiniciar(func() { time.Sleep(time.Duration(rand.Intn(20)) * time.Millisecond) })
+			}
+		}()
+	}
+	const W = 6
+	for w := range W {
+		var usar []*noTeste
+		for i, n := range x.nos {
+			if i != x.ruim {
+				usar = append(usar, n)
+			}
+		}
+		gente.Add(1)
+		go func() {
+			defer gente.Done()
+			r := rand.New(rand.NewSource(rand.Int63()))
+			for i := range 25 {
+				x.passo(usar[(w+i)%len(usar)], r, fmt.Sprint("tarefa ", w, "-", i), w, W)
+			}
+		}()
+	}
+	gente.Wait()
+	close(fim)
+	fundo.Wait()
+}
+
+func (x *caos) conferir() {
+	t, ctx := x.t, context.Background()
+	t.Helper()
+	switch x.modo {
+	case "morto":
+		// Fora por dias demais, ele só volta vazio. Os outros já lembram as
+		// exclusões há mais tempo do que elas costumam durar.
+		for i, n := range x.nos {
+			if i != x.ruim {
+				n.c.reparar(ctx)
+				n.envelhecer(t, 11)
+			}
+		}
+		for range 2 {
+			for i, n := range x.nos {
+				if i != x.ruim {
+					n.c.reparar(ctx)
+				}
+			}
+		}
+		x.g.pastas[x.para[x.ruim]] = t.TempDir()
+		x.reiniciar(func() {})
+	case "reinicia":
+		if x.nos[x.ruim].fora.Load() {
+			x.reiniciar(func() {})
+		}
+	case "lento":
+		x.nos[x.ruim].filtro.Store(nil)
+	}
+	assentar(t, x.nos)
+	for i, n := range x.nos {
+		n.baldes.tirar("bal")
+		for _, o := range x.objs {
+			s := n.le(o.k, o.vid)
+			if o.apagou && s != "NoSuchVersion" || !o.tentou && s != o.texto || s != o.texto && s != "NoSuchVersion" {
+				x.falhou("servidor %d: %s/%s tem %q, esperava %q (tentou apagar %v, apagou %v)", i, o.k, o.vid, s, o.texto, o.tentou, o.apagou)
+			}
+		}
+		for k := range x.soltos {
+			x.conferirSolto(n, k, false)
+		}
+		l, _, _ := n.lista(t, "", "", "", "", 10000)
+		for _, o := range x.objs {
+			tem := slices.ContainsFunc(l, func(s string) bool { return strings.TrimRight(s, "*-") == o.k+" "+o.vid })
+			if !o.tentou && !tem || o.apagou && tem {
+				x.falhou("servidor %d: %s/%s na lista de versões: %v", i, o.k, o.vid, tem)
+			}
+		}
+		if q := n.c.perdidos.Load(); q != 0 {
+			x.falhou("servidor %d: %d sem cópia boa", i, q)
+		}
+	}
+	b, err := x.nos[0].lerBalde(ctx, "bal")
+	if err != nil {
+		t.Fatal(x.nome, err)
+	}
+	for id := range x.marcas {
+		if !slices.ContainsFunc(b.Cors, func(c RegraCors) bool { return c.ID == id }) {
+			x.falhou("mudança de balde perdida: %s", id)
+		}
+	}
+	for _, n := range x.nos { // a falha entre levar o conteúdo e confirmá-lo deixa sobras
+		ontem := time.Now().Add(-25 * time.Hour)
+		filepath.WalkDir(filepath.Join(n.c.arm.dir, "blobs"), func(p string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() {
+				os.Chtimes(p, ontem, ontem)
+			}
+			return nil
+		})
+		n.c.arm.limparOrfaos()
+	}
+	integro(t, x.nos)
+	// Feita a mudança, qualquer um pode cair.
+	x.nos[0].fora.Store(true)
+	for _, o := range x.objs {
+		if s := x.nos[1].le(o.k, o.vid); !o.tentou && s != o.texto {
+			x.falhou("sem o primeiro: %s/%s tem %q", o.k, o.vid, s)
+		}
+	}
+	x.nos[0].fora.Store(false)
+}
+
+func TestCaos(t *testing.T) {
+	voltas, _ := strconv.Atoi(os.Getenv("PAIOL_CAOS"))
+	unica, _ := strconv.Atoi(os.Getenv("PAIOL_CAOS_SEMENTE"))
+	for _, m := range []struct{ de, para []int }{
+		{[]int{0}, []int{0, 1, 2}},
+		{[]int{0, 1, 2}, []int{0, 1, 2, 3, 4}},
+		{[]int{0, 1, 2, 3, 4}, []int{0, 1, 2, 3}},
+		{[]int{0, 1, 2, 3}, []int{0, 1, 2}},
+	} {
+		for _, modo := range []string{"normal", "lento", "reinicia", "morto"} {
+			t.Run(fmt.Sprintf("%d-%d/%s", len(m.de), len(m.para), modo), func(t *testing.T) {
+				rodada := func(semente int, junto bool) {
+					ok := t.Run(fmt.Sprintf("semente %d junto %v", semente, junto), func(t *testing.T) {
+						r := rand.New(rand.NewSource(int64(semente)))
+						x := novoCaos(t, modo, fmt.Sprint(semente), m.de, m.para, r)
+						if junto {
+							x.tudoJunto()
+						} else {
+							x.umPorVez(r)
+						}
+						if !t.Failed() {
+							x.conferir()
+						}
+					})
+					if !ok {
+						t.FailNow()
+					}
+				}
+				if unica > 0 {
+					rodada(unica, false)
+					return
+				}
+				rodada(1, false)
+				for i := range voltas {
+					rodada(i+2, false)
+					rodada(i+2, true)
+				}
+			})
+		}
+	}
+}

@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -36,6 +38,11 @@ type Meta struct {
 	Envio string            `json:"envio,omitempty"`
 	Mod   int64             `json:"mod"` // ms
 	Dados json.RawMessage   `json:"dados,omitempty"`
+	// Versionamento (versoes.go). Ausentes nos objetos gravados sem ele.
+	Vid   string `json:"vid,omitempty"`   // id da versão; "null" = gravado com o versionamento suspenso
+	Seq   int64  `json:"seq,omitempty"`   // ordem de criação entre as versões, em nanossegundos
+	Marca bool   `json:"marca,omitempty"` // marcador de exclusão
+	VCop  string `json:"vcop,omitempty"`  // V da cópia em _versoes, quando difere da V do vigente
 }
 
 func (m *Meta) hora() time.Time { return time.UnixMilli(m.Mod).UTC() }
@@ -46,6 +53,7 @@ var (
 	bktMeta       = []byte("meta")
 	bktBlobs      = []byte("blobs")
 	bktEstado     = []byte("estado")
+	bktPromessas  = []byte("promessas") // registro -> maior rodada prometida
 	errNaoExiste  = errors.New("não existe")
 	errIDInvalido = errors.New("identificador inválido")
 )
@@ -57,6 +65,7 @@ type Armazem struct {
 	minLivre int64
 	apagaJa  bool // servidor único: não precisa guardar marca de exclusão
 	p        porao
+	travas   [256]sync.RWMutex // por conteúdo; veja travaBlob
 }
 
 func abrirArmazem(dir string, minLivre int64, apagaJa bool) (*Armazem, error) {
@@ -79,7 +88,7 @@ func abrirArmazem(dir string, minLivre int64, apagaJa bool) (*Armazem, error) {
 	}
 	db.MaxBatchDelay = 2 * time.Millisecond
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, b := range [][]byte{bktMeta, bktBlobs, bktEstado, bktUso, bktFrios} {
+		for _, b := range [][]byte{bktMeta, bktBlobs, bktEstado, bktUso, bktFrios, bktPromessas} {
 			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
 				return err
 			}
@@ -135,51 +144,64 @@ func (a *Armazem) versoes(ks [][2]string) ([]string, error) {
 	return r, err
 }
 
+// travaBlob impede que um conteúdo seja apagado enquanto um registro o adota.
+// Quem segura uma destas travas não pega outra.
+func (a *Armazem) travaBlob(id string) *sync.RWMutex {
+	h := fnv.New32a()
+	h.Write([]byte(id))
+	return &a.travas[h.Sum32()%256]
+}
+
 // confirmar publica um registro. É idempotente e nunca troca um registro por
-// outro mais antigo.
-func (a *Armazem) confirmar(m *Meta) error {
-	if m.Blob != "" {
-		p, _, err := a.achar(m.Blob)
-		if errors.Is(err, errIDInvalido) {
-			return err
-		}
-		st, err := os.Stat(p)
-		if err != nil || st.Size() != tamCifrado(m.Tam) {
-			return errSemBlob
-		}
-	}
-	v, err := json.Marshal(m)
+// outro mais antigo. Os de "junto", sem conteúdo, entram na mesma transação.
+func (a *Armazem) confirmar(m *Meta, junto ...*Meta) error {
+	apagar, recusado, err := a.confirmarIndice(append([]*Meta{m}, junto...))
 	if err != nil {
 		return err
 	}
-	var apagar string
-	err = a.db.Batch(func(tx *bolt.Tx) error {
-		apagar = ""
-		bk, bl := tx.Bucket(bktMeta), tx.Bucket(bktBlobs)
-		id := chaveIdx(m.B, m.K)
-		if ant := bk.Get(id); ant != nil {
-			var x Meta
-			if err := json.Unmarshal(ant, &x); err != nil {
-				return err
-			}
-			if x.V >= m.V {
-				if x.Blob != m.Blob {
-					apagar = m.Blob
-				}
-				return nil
-			}
-			if x.Blob != m.Blob {
-				apagar = x.Blob
-				if err := esquecerBlob(tx, x.Blob); err != nil {
-					return err
-				}
-			}
+	for _, id := range apagar {
+		a.apagarBlob(id)
+	}
+	if recusado {
+		return errVersaoApagada
+	}
+	return nil
+}
+
+func (a *Armazem) confirmarIndice(ms []*Meta) (apagar []string, recusado bool, err error) {
+	m := ms[0]
+	if m.Blob != "" {
+		// Da conferência do arquivo até o registro, ninguém pode apagá-lo.
+		t := a.travaBlob(m.Blob)
+		t.RLock()
+		defer t.RUnlock()
+		p, _, err := a.achar(m.Blob)
+		if errors.Is(err, errIDInvalido) {
+			return nil, false, err
 		}
-		if m.Blob != "" {
-			if err := bl.Put([]byte(m.Blob), id); err != nil {
+		st, err := os.Stat(p)
+		if err != nil || st.Size() != tamCifrado(m.Tam) {
+			return nil, false, errSemBlob
+		}
+	}
+	err = a.db.Batch(func(tx *bolt.Tx) error {
+		apagar, recusado = nil, false
+		var mexidos []*Meta
+		for _, x := range ms {
+			l, rec, err := a.aplicar(tx, x)
+			if err != nil {
 				return err
 			}
-			if a.p.dir != "" {
+			mexidos, recusado = append(mexidos, l...), recusado || rec
+		}
+		for _, x := range mexidos {
+			sobra, err := acertarDono(tx, x)
+			if err != nil {
+				return err
+			}
+			if sobra != "" {
+				apagar = append(apagar, sobra)
+			} else if x == m && m.Blob != "" && a.p.dir != "" {
 				if _, frio, _ := a.achar(m.Blob); frio { // SSD cheio: foi direto ao porão
 					if err := tx.Bucket(bktFrios).Put([]byte(m.Blob), numero(tamCifrado(m.Tam))); err != nil {
 						return err
@@ -187,15 +209,168 @@ func (a *Armazem) confirmar(m *Meta) error {
 				}
 			}
 		}
-		if m.Del && a.apagaJa {
-			return bk.Delete(id)
-		}
-		return bk.Put(id, v)
+		return nil
 	})
-	if err == nil && apagar != "" {
-		a.apagarBlob(apagar)
+	return apagar, recusado, err
+}
+
+// aplicar põe um registro no índice e devolve os que mudaram, cujo conteúdo
+// pode ter trocado de dono.
+func (a *Armazem) aplicar(tx *bolt.Tx, m *Meta) (mexidos []*Meta, recusado bool, err error) {
+	b, k := origem(m.B, m.K)
+	mexidos = []*Meta{m}
+	if m.B != bVersoes && !m.Del && !interno(b) {
+		// Uma versão apagada de vez não volta como vigente.
+		x, err := lerIdx(tx, chaveIdx(bVersoes, chaveVersao(b, k, m.versaoS3())))
+		if err != nil {
+			return nil, false, err
+		}
+		if x != nil && x.Del && m.seq() <= x.Seq {
+			return mexidos, true, nil
+		}
 	}
-	return err
+	x, entrou, err := a.trocarRegistro(tx, m)
+	if err != nil {
+		return nil, false, err
+	}
+	mexidos = append(mexidos, x)
+	// Quem gravou por cima pode não ter visto o objeto de antes do versionamento
+	// que está aqui, ou que chega agora, atrasado.
+	antigo := x
+	if m.viraNula(x) {
+		antigo = m
+	}
+	if m.viraNula(x) || x.viraNula(m) {
+		if x, _, err = a.trocarRegistro(tx, antigo.comoVersao()); err != nil {
+			return nil, false, err
+		}
+		mexidos = append(mexidos, x)
+	}
+	if m.B != bVersoes && m.Vid != "" {
+		// Mesmo com o vigente já mais novo, a versão entra: de duas gravações
+		// simultâneas, nenhuma se perde.
+		if x, _, err = a.trocarRegistro(tx, m.comoVersao()); err != nil {
+			return nil, false, err
+		}
+		mexidos = append(mexidos, x)
+	}
+	if m.B == bVersoes && m.Del && entrou {
+		// Este servidor perdeu a troca do vigente; acertarVigente traz o novo.
+		id := chaveIdx(b, k)
+		if x, err = lerIdx(tx, id); err != nil {
+			return nil, false, err
+		}
+		if x.vivo() && x.versaoS3() == m.Vid && x.seq() <= m.Seq {
+			if err := tx.Bucket(bktMeta).Delete(id); err != nil {
+				return nil, false, err
+			}
+			mexidos = append(mexidos, x)
+		}
+	}
+	return mexidos, false, nil
+}
+
+// respPromessa diz se o servidor aceitou a rodada V. Se não, V é a que ele já
+// prometeu ou gravou, para a próxima tentativa passar dela. M é o que ele tem,
+// mesmo quando recusa a promessa.
+type respPromessa struct {
+	OK bool   `json:"ok"`
+	V  string `json:"v"`
+	M  *Meta  `json:"m,omitempty"`
+}
+
+// prometer e aceitar são as duas fases de uma mudança que depende do valor
+// anterior (veja Cluster.mudarRegistro). A promessa fica no disco: esquecê-la
+// em uma queda deixaria passar uma gravação que já perdeu a vez.
+func (a *Armazem) prometer(b, k, v string) (r respPromessa, err error) {
+	err = a.db.Update(func(tx *bolt.Tx) error {
+		id := chaveIdx(b, k)
+		m, err := lerIdx(tx, id)
+		if err != nil {
+			return err
+		}
+		maior := string(tx.Bucket(bktPromessas).Get(id))
+		if m != nil {
+			maior = max(maior, m.V)
+		}
+		if v <= maior {
+			r = respPromessa{V: maior, M: m}
+			return nil
+		}
+		r = respPromessa{OK: true, V: v, M: m}
+		return tx.Bucket(bktPromessas).Put(id, []byte(v))
+	})
+	return
+}
+
+func (a *Armazem) aceitar(m *Meta) (r respPromessa, err error) {
+	err = a.db.Update(func(tx *bolt.Tx) error {
+		id := chaveIdx(m.B, m.K)
+		// A promessa é conferida mesmo se o registro já estiver aqui: o reparo
+		// pode tê-lo trazido, e quem prometeu a outro não pode contar para este.
+		if p := string(tx.Bucket(bktPromessas).Get(id)); p > m.V {
+			r = respPromessa{V: p}
+			return nil
+		}
+		ant, _, err := a.trocarRegistro(tx, m)
+		if err != nil {
+			return err
+		}
+		if ant != nil && ant.V > m.V {
+			r = respPromessa{V: ant.V}
+			return nil
+		}
+		r = respPromessa{OK: true, V: m.V}
+		return tx.Bucket(bktPromessas).Delete(id) // daqui em diante, vale a V do registro
+	})
+	return
+}
+
+func lerIdx(tx *bolt.Tx, id []byte) (*Meta, error) {
+	v := tx.Bucket(bktMeta).Get(id)
+	if v == nil {
+		return nil, nil
+	}
+	m := &Meta{}
+	return m, json.Unmarshal(v, m)
+}
+
+// trocarRegistro põe m no índice, se não houver lá um igual ou mais novo.
+// Devolve o que estava antes.
+func (a *Armazem) trocarRegistro(tx *bolt.Tx, m *Meta) (ant *Meta, entrou bool, err error) {
+	id := chaveIdx(m.B, m.K)
+	if ant, err = lerIdx(tx, id); err != nil || ant != nil && ant.V >= m.V {
+		return ant, false, err
+	}
+	if m.Del && a.apagaJa {
+		return ant, true, tx.Bucket(bktMeta).Delete(id)
+	}
+	v, err := json.Marshal(m)
+	if err != nil {
+		return ant, false, err
+	}
+	return ant, true, tx.Bucket(bktMeta).Put(id, v)
+}
+
+// acertarDono aponta o conteúdo de x para um registro que ainda o use. O
+// vigente e a cópia dele em _versoes dividem o mesmo conteúdo; a cópia tem
+// preferência, porque fica quando o vigente muda. Se ninguém mais o usa, tira
+// dos índices e devolve o id, para apagar depois da transação.
+func acertarDono(tx *bolt.Tx, x *Meta) (sobra string, err error) {
+	if x == nil || x.Blob == "" {
+		return "", nil
+	}
+	b, k := origem(x.B, x.K)
+	for _, id := range [][]byte{chaveIdx(bVersoes, chaveVersao(b, k, x.versaoS3())), chaveIdx(b, k)} {
+		r, err := lerIdx(tx, id)
+		if err != nil {
+			return "", err
+		}
+		if r != nil && r.Blob == x.Blob {
+			return "", tx.Bucket(bktBlobs).Put([]byte(x.Blob), id)
+		}
+	}
+	return x.Blob, esquecerBlob(tx, x.Blob)
 }
 
 // descartar remove a cópia local se ela ainda estiver na versão dada.
@@ -212,13 +387,12 @@ func (a *Armazem) descartar(b, k, versao string) error {
 		if err := json.Unmarshal(v, &x); err != nil || x.V != versao {
 			return err
 		}
-		if x.Blob != "" {
-			apagar = x.Blob
-			if err := esquecerBlob(tx, x.Blob); err != nil {
-				return err
-			}
+		if err := bk.Delete(id); err != nil {
+			return err
 		}
-		return bk.Delete(id)
+		var err error
+		apagar, err = acertarDono(tx, &x)
+		return err
 	})
 	if err == nil && apagar != "" {
 		a.apagarBlob(apagar)
@@ -373,12 +547,29 @@ func (a *Armazem) abrirBlob(id string, de int64) (io.ReadCloser, error) {
 	return f, nil
 }
 
+func (a *Armazem) blobEmUso(id string) (usado bool, err error) {
+	err = a.db.View(func(tx *bolt.Tx) error {
+		usado = tx.Bucket(bktBlobs).Get([]byte(id)) != nil
+		return nil
+	})
+	return
+}
+
+// apagarBlob remove um conteúdo, se nenhum registro o tiver adotado de novo.
 func (a *Armazem) apagarBlob(id string) {
-	if p, err := a.caminho(id); err == nil {
-		os.Remove(p)
-		if a.p.dir != "" {
-			os.Remove(caminhoEm(a.p.dir, id))
-		}
+	p, err := a.caminho(id)
+	if err != nil {
+		return
+	}
+	t := a.travaBlob(id)
+	t.Lock()
+	defer t.Unlock()
+	if usado, err := a.blobEmUso(id); err != nil || usado {
+		return
+	}
+	os.Remove(p)
+	if a.p.dir != "" {
+		os.Remove(caminhoEm(a.p.dir, id))
 	}
 }
 
@@ -396,15 +587,17 @@ func (a *Armazem) limparOrfaosEm(dir string) (n int) {
 		if err != nil || d.IsDir() {
 			return nil
 		}
-		i, err := d.Info()
+		if i, err := d.Info(); err != nil || time.Since(i.ModTime()) < 24*time.Hour {
+			return nil
+		}
+		t := a.travaBlob(d.Name())
+		t.Lock()
+		defer t.Unlock()
+		i, err := os.Stat(p) // pode ter sido regravado antes da trava
 		if err != nil || time.Since(i.ModTime()) < 24*time.Hour {
 			return nil
 		}
-		usado := false
-		if a.db.View(func(tx *bolt.Tx) error {
-			usado = tx.Bucket(bktBlobs).Get([]byte(d.Name())) != nil
-			return nil
-		}) == nil && !usado {
+		if usado, err := a.blobEmUso(d.Name()); err == nil && !usado {
 			os.Remove(p)
 			n++
 		}
