@@ -499,6 +499,9 @@ func comando(args []string) error {
 			if e.Perdidos > 0 {
 				obs += fmt.Sprintf(" %d arquivos sem nenhuma cópia boa (veja os registros)", e.Perdidos)
 			}
+			if e.Presas > 0 {
+				obs += fmt.Sprintf(" %d registros recusados pela trava de objetos (veja os registros)", e.Presas)
+			}
 			fmt.Fprintf(tab, "%s\t%s\t%.1f GB\t%.1f GB\t%s\n", e.Servidor, ar, float64(e.Livre)/1e9, float64(e.Total)/1e9, obs)
 		}
 		if len(es) > 1 {

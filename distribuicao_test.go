@@ -555,11 +555,11 @@ func TestAntigoTrocadoSemSerVisto(t *testing.T) {
 				} else {
 					vid = nos[1].por(t, "k", "novo")
 				}
-				if _, err := nos[1].apagarObjeto(ctx, "bal", "k", vidNulo); paraErro(err) != eMudanca {
+				if _, err := nos[1].apagarObjeto(ctx, "bal", "k", vidNulo, false); paraErro(err) != eMudanca {
 					t.Error("disse que não há a versão null:", err)
 				}
 				if op == "grava e apaga a versão" {
-					if _, err := nos[1].apagarObjeto(ctx, "bal", "k", vid); paraErro(err) != eMudanca {
+					if _, err := nos[1].apagarObjeto(ctx, "bal", "k", vid, false); paraErro(err) != eMudanca {
 						t.Error("apagou sem saber qual é a anterior:", err)
 					}
 				}
@@ -712,7 +712,7 @@ func TestInexistenteSoComTodos(t *testing.T) {
 	nos[0].fora.Store(true)
 	espera(t, n.le("k", ""), "ServiceUnavailable")
 	espera(t, n.le("k", vidNulo), "ServiceUnavailable")
-	if _, err := n.apagarObjeto(ctx, "bal", "k", vidNulo); paraErro(err) != eMudanca {
+	if _, err := n.apagarObjeto(ctx, "bal", "k", vidNulo, false); paraErro(err) != eMudanca {
 		t.Error(err)
 	}
 	existe := errors.New("existe")

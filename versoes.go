@@ -41,7 +41,7 @@ func chaveVersao(b, k, vid string) string { return b + "\x00" + k + "\x00" + vid
 // origem traduz a chave de uma versão para o objeto a que ela pertence. Vale
 // para tudo o que depende do nome: servidores donos, chave de cifra e Porão.
 func origem(b, k string) (string, string) {
-	if b != bVersoes {
+	if b != bVersoes && b != bTravas {
 		return b, k
 	}
 	b, k, _ = strings.Cut(k, "\x00")
@@ -220,8 +220,9 @@ func (c *Cluster) reservar(ctx context.Context, m *Meta) error {
 	return nil
 }
 
-// ajustar muda um registro sem mudar o conteúdo: f altera a cópia recebida.
-// vid vazio é o objeto vigente. Uma gravação nova sempre vence o ajuste.
+// ajustar muda um registro sem mudar o conteúdo: f altera a cópia recebida e
+// pode ser chamada mais de uma vez. vid vazio é o objeto vigente. Uma gravação
+// nova sempre vence o ajuste.
 func (c *Cluster) ajustar(ctx context.Context, b, k, vid string, f func(*Meta) error) (*Meta, error) {
 	ctx = context.WithoutCancel(ctx)
 	if c.unico() {
@@ -248,39 +249,84 @@ func (c *Cluster) ajustar(ctx context.Context, b, k, vid string, f func(*Meta) e
 				return nil, err
 			}
 		}
+		if ehVigente && m.seq() != vig.seq() {
+			continue // a "null" foi trocada entre as duas leituras
+		}
 		novo := *m
 		if err := f(&novo); err != nil {
 			return nil, err
 		}
-		novo.V, novo.VCop = versaoAjuste(m.V), ""
-		pub := &novo
-		if !ehVigente {
-			pub = novo.comoVersao()
-		} else if vig.V != m.V {
-			novo.V, novo.VCop = versaoAjuste(vig.V), novo.V
-		}
-		if err := c.espalhar(ctx, pub, c.donos(b, k)); err != nil {
-			return nil, err
-		}
-		if ehVigente || c.unico() {
+		if err = c.espalharAjuste(ctx, vig, m, &novo, ehVigente); err == nil {
 			return &novo, nil
 		}
-		// Se esta versão virou a vigente no meio do caminho, ajusta também lá.
-		if vig, err = c.registro(ctx, b, k); err != nil {
+		// Se o conteúdo lido foi trocado ou apagado no meio do caminho, nenhum
+		// servidor o tem mais: vale tentar de novo com o que ficou no lugar.
+		x, e := c.lerVersao(ctx, b, k, id)
+		if c.unico() || e == nil && x.seq() == m.seq() || e != nil && !errors.Is(e, errNaoExiste) {
 			return nil, err
-		}
-		if !vig.vivo() || vig.versaoS3() != id {
-			return &novo, nil
 		}
 	}
 	return nil, errQuorum
 }
 
+// espalharAjuste publica novo, a mudança feita em m, e confere que o vigente e
+// a cópia dele em _versoes ficaram iguais.
+func (c *Cluster) espalharAjuste(ctx context.Context, vig, m, novo *Meta, ehVigente bool) error {
+	b, k := m.B, m.K
+	novo.V, novo.VCop = versaoAjuste(m.V), ""
+	if m.Vid == "" && !c.unico() {
+		est, err := c.estadoVersoesAgora(ctx, b)
+		if err != nil {
+			return err
+		}
+		if est != "" {
+			// Outro servidor pode estar gravando por cima, e já ter lido este
+			// objeto sem o ajuste para fazer dele a versão "null". O ajuste vai
+			// também para lá, depois de o original estar a salvo na maioria.
+			if err := c.espalhar(ctx, m.comoVersao(), c.donos(b, k)); err != nil {
+				return err
+			}
+			novo.Vid, novo.Seq = vidNulo, m.seq()
+		}
+	}
+	pub := novo
+	if !ehVigente {
+		pub = novo.comoVersao()
+	} else if vig.V != m.V {
+		novo.V, novo.VCop = versaoAjuste(vig.V), novo.V
+	}
+	if err := c.espalhar(ctx, pub, c.donos(b, k)); err != nil || c.unico() || novo.Vid == "" {
+		return err
+	}
+	// Outro ajuste simultâneo pode ter vencido em só um dos dois registros, e
+	// esta versão pode ter acabado de virar a vigente. Vale o que ficou na cópia.
+	vig, err := c.registro(ctx, b, k)
+	if err != nil || !vig.vivo() || vig.Vid != novo.Vid {
+		return err
+	}
+	cop, err := c.registro(ctx, bVersoes, chaveVersao(b, k, novo.Vid))
+	if err != nil || !vig.perdeuAjuste(cop) {
+		return err
+	}
+	return c.acertarVigente(ctx, b, k, "")
+}
+
+// perdeuAjuste diz se a cópia do vigente em _versoes tem um ajuste que falta nele.
+func (m *Meta) perdeuAjuste(cop *Meta) bool {
+	return cop.vivo() && m.Vid != "" && m.Vid == cop.Vid && m.seq() == cop.seq() && cop.V > m.comoVersao().V
+}
+
 // excluirVersao apaga uma versão de vez. É o único caminho para isso: o que
 // puder impedir uma exclusão definitiva deve ser conferido aqui. cond, se
 // houver, recebe a versão antes de ela ser apagada. Devolve a versão apagada,
-// ou nil se ela já não existia.
+// ou nil se ela já não existia. Se a versão estiver travada, devolve eTravado.
 func (c *Cluster) excluirVersao(ctx context.Context, b, k, vid string, cond func(*Meta) error) (*Meta, error) {
+	return c.excluirVersaoFurando(ctx, b, k, vid, false, cond)
+}
+
+// excluirVersaoFurando é excluirVersao com a opção de passar por cima de uma
+// retenção GOVERNANCE, só para o administrador que pediu isso.
+func (c *Cluster) excluirVersaoFurando(ctx context.Context, b, k, vid string, fura bool, cond func(*Meta) error) (*Meta, error) {
 	ctx = context.WithoutCancel(ctx)
 	if c.unico() {
 		t := c.trava(b, k)
@@ -293,7 +339,7 @@ func (c *Cluster) excluirVersao(ctx context.Context, b, k, vid string, cond func
 	}
 	m, err := c.lerVersao(ctx, b, k, vid)
 	if errors.Is(err, errNaoExiste) {
-		if m, err = c.versaoDaMinoria(ctx, b, k, vid); m == nil {
+		if m, err = c.versaoDaMinoria(ctx, b, k, vid, fura); m == nil {
 			return nil, err
 		}
 	} else if err != nil {
@@ -304,18 +350,36 @@ func (c *Cluster) excluirVersao(ctx context.Context, b, k, vid string, cond func
 			return nil, err
 		}
 	}
+	// Antes de mexer em qualquer coisa. Daqui em diante, ninguém mais a trava.
+	comTrava, err := c.autorizarExclusao(ctx, m, fura)
+	if err != nil {
+		return nil, err
+	}
 	morta := &Meta{B: bVersoes, K: chaveVersao(b, k, vid), V: versaoTroca(m.V), Vid: vid, Seq: m.seq(), Del: true, Mod: time.Now().UnixMilli()}
+	if comTrava {
+		if err := morta.porTrava(Trava{Apagada: true}); err != nil {
+			return nil, err
+		}
+	}
 	ehVigente := vig.vivo() && vig.versaoS3() == vid
 	if c.unico() {
+		somem := []*Meta{morta}
+		if comTrava {
+			reg, err := c.arm.meta(bTravas, morta.K)
+			if err != nil {
+				return nil, err
+			}
+			somem = append(somem, &Meta{B: bTravas, K: morta.K, V: proximaVersao(reg), Del: true})
+		}
 		if !ehVigente {
-			return m, c.arm.confirmar(morta)
+			return m, c.arm.confirmar(somem[0], somem[1:]...)
 		}
 		ant, err := c.versaoMaisNova(ctx, b, k, vid, vig.seq())
 		if err != nil {
 			return nil, err
 		}
 		// Na mesma transação: não há queda que deixe só metade feita.
-		return m, c.arm.confirmar(novoVigente(b, k, ant, versaoTroca(vig.V)), morta)
+		return m, c.arm.confirmar(novoVigente(b, k, ant, versaoTroca(vig.V)), somem...)
 	}
 	// Primeiro a anterior volta a ser a vigente, só depois esta some: uma
 	// queda no meio não deixa o objeto sem conteúdo.
@@ -326,6 +390,24 @@ func (c *Cluster) excluirVersao(ctx context.Context, b, k, vid string, cond func
 	}
 	if err := c.espalhar(ctx, morta, c.donos(b, k)); err != nil {
 		return nil, err
+	}
+	// Uma exclusão sem marca, de um servidor desatualizado, pode ter sido recusada
+	// em algum servidor e posto a versão à frente desta: o reparo a traria de volta.
+	for tent := 0; comTrava; tent++ {
+		x := c.emTodos(ctx, bVersoes, morta.K)
+		if !x.vivo() || x.seq() != morta.Seq {
+			break
+		}
+		if tent == 10 {
+			return nil, errQuorum
+		}
+		morta.V = versaoTroca(x.V)
+		if err := c.espalhar(ctx, morta, c.donos(b, k)); err != nil {
+			return nil, err
+		}
+	}
+	if comTrava { // só agora: com a exclusão na maioria, quem travar a encontra
+		c.esquecerTrava(ctx, morta.K, func(t *Trava) bool { return t.Apagada && t.Seq == morta.Seq })
 	}
 	// Outro servidor pode ter posto esta versão como vigente no meio do
 	// caminho. Se o vigente está de pé, basta: quem grava uma versão mais nova
@@ -349,12 +431,15 @@ func (c *Cluster) excluirVersao(ctx context.Context, b, k, vid string, cond func
 // não conhece: a de uma gravação que não chegou a ser confirmada. Sem apagá-la
 // também, o reparo a espalharia depois de o cliente ouvir que ela não existe. Se
 // ela já foi apagada, garante que a maioria saiba disso.
-func (c *Cluster) versaoDaMinoria(ctx context.Context, b, k, vid string) (*Meta, error) {
+func (c *Cluster) versaoDaMinoria(ctx context.Context, b, k, vid string, fura bool) (*Meta, error) {
 	if c.unico() {
 		return nil, nil
 	}
 	if m := c.emTodos(ctx, bVersoes, chaveVersao(b, k, vid)); m != nil {
 		if m.Del {
+			if err := c.travadaEscondida(ctx, m, fura); err != nil {
+				return nil, err
+			}
 			return nil, c.espalhar(ctx, m, c.donos(b, k))
 		}
 		return m.comoObjeto(), nil
@@ -414,8 +499,8 @@ func (c *Cluster) vigenteMorto(ctx context.Context, vig *Meta) (bool, error) {
 }
 
 // acertarVigente faz o vigente ser a versão viva mais nova (um marcador
-// também é uma versão). Só mexe se ele faltar, for mais velho que ela ou for de
-// uma versão apagada. piso é a maior V que quem chama conhece: a do acerto
+// também é uma versão). Só mexe se ele faltar, for mais velho que ela, não
+// tiver um ajuste dela ou for de uma versão apagada. piso é a maior V que quem chama conhece: a do acerto
 // passa dela, mas perde de qualquer gravação nova.
 func (c *Cluster) acertarVigente(ctx context.Context, b, k, piso string) error {
 	ctx = context.WithoutCancel(ctx)
@@ -438,7 +523,7 @@ func (c *Cluster) acertarVigente(ctx context.Context, b, k, piso string) error {
 			piso = max(piso, vig.V)
 		}
 		if vig.vivo() {
-			if topo == nil || topo.seq() <= vig.seq() {
+			if topo == nil || topo.seq() <= vig.seq() && !vig.perdeuAjuste(topo) {
 				if morto, err := c.vigenteMorto(ctx, vig); err != nil || !morto {
 					return err
 				}
@@ -459,7 +544,7 @@ func (c *Cluster) acertarVigente(ctx context.Context, b, k, piso string) error {
 }
 
 // conferente acha, no índice deste servidor, objetos cujo vigente não é a
-// versão mais nova: sobra de uma queda no meio de uma troca. Recebe os
+// versão mais nova, com o último ajuste: sobra de uma queda no meio de uma troca. Recebe os
 // registros em ordem e só consulta os outros servidores se algo divergir.
 type conferente struct {
 	c      *Cluster
@@ -498,7 +583,7 @@ func (f *conferente) fechar() error {
 	if err != nil {
 		return err
 	}
-	if topo == nil && (!vig.vivo() || vig.Vid == "") || topo != nil && vig.vivo() && vig.seq() >= topo.seq() {
+	if topo == nil && (!vig.vivo() || vig.Vid == "") || topo != nil && vig.vivo() && vig.seq() >= topo.seq() && !vig.perdeuAjuste(topo) {
 		return nil
 	}
 	if err := f.c.acertarVigente(f.ctx, b, k, ""); errors.Is(err, errPerdido) && topo != nil {
@@ -766,10 +851,11 @@ func (s *Servidor) lerObjeto(ctx context.Context, b, k, vid string) (*Meta, erro
 }
 
 // apagarObjeto atende uma exclusão da API: sem vid, a exclusão comum; com vid,
-// a definitiva. Devolve o marcador criado ou a versão apagada, se houver.
-func (s *Servidor) apagarObjeto(ctx context.Context, balde, chave, vid string) (*Meta, error) {
+// a definitiva, com fura como em excluirVersaoFurando. Devolve o marcador
+// criado ou a versão apagada, se houver.
+func (s *Servidor) apagarObjeto(ctx context.Context, balde, chave, vid string, fura bool) (*Meta, error) {
 	if vid != "" {
-		return s.c.excluirVersao(ctx, balde, chave, vid, nil)
+		return s.c.excluirVersaoFurando(ctx, balde, chave, vid, fura, nil)
 	}
 	est, err := s.c.estadoVersoes(ctx, balde)
 	if err != nil {
@@ -785,12 +871,12 @@ func (s *Servidor) apagarObjeto(ctx context.Context, balde, chave, vid string) (
 	return m, nil
 }
 
-func (s *Servidor) apagarUm(w http.ResponseWriter, r *http.Request, balde, chave string) error {
+func (s *Servidor) apagarUm(w http.ResponseWriter, r *http.Request, balde, chave string, quem *Quem) error {
 	vid, err := versaoPedida(r.URL.Query())
 	if err != nil {
 		return err
 	}
-	m, err := s.apagarObjeto(r.Context(), balde, chave, vid)
+	m, err := s.apagarObjeto(r.Context(), balde, chave, vid, furaGovernanca(r, quem))
 	if err != nil {
 		return err
 	}
@@ -842,7 +928,14 @@ func (s *Servidor) gravarVersionamento(w http.ResponseWriter, r *http.Request, n
 			}
 		}
 	}
-	if err := s.mudarBalde(ctx, nome, func(b *Balde) { b.Versoes = x.Status }, nil, 0); err != nil {
+	err = s.mudarBaldeSe(ctx, nome, func(b *Balde) error {
+		if b.Trava != nil && x.Status != versAtivo {
+			return eTravaVersoes
+		}
+		b.Versoes = x.Status
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 	if !s.c.unico() {

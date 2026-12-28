@@ -50,11 +50,20 @@ type Cluster struct {
 	// sinais para a tela de estado
 	corrompidos atomic.Int64
 	perdidos    atomic.Int64 // conteúdos sem nenhuma cópia boa, na última volta do reparo
+	presas      atomic.Int64 // registros que a trava de objetos recusou em outro servidor, na mesma volta
 	avisados    sync.Map     // os que já foram para os registros
 	ultReparo   atomic.Int64
 	// versiona diz o estado do versionamento de um balde ("" = nunca ligado).
 	// Sem "agora", a resposta pode ter alguns segundos.
 	versiona func(ctx context.Context, balde string, agora bool) (string, error)
+	// regraTrava diz a trava de objetos de um balde (nil = desligada). A resposta
+	// pode ter alguns segundos.
+	regraTrava func(ctx context.Context, balde string) (*RegraTrava, error)
+	relogio    cache[[2]time.Time] // veja horaSegura
+	// segura impede que saia o balde que acabou de receber um objeto, ou diz que
+	// ele já saiu. Só em cluster; com um servidor, basta a trava saida.
+	segura func(ctx context.Context, balde string) error
+	saida  sync.RWMutex // remover um balde espera as gravações em curso
 }
 
 var errQuorum = errors.New("servidores insuficientes no ar para garantir a operação")
@@ -68,6 +77,7 @@ const vidaExclusao = 10 * 24 * time.Hour
 
 func novoCluster(urls []string, eu string, copias int, arm *Armazem, mestra []byte) *Cluster {
 	c := &Cluster{copias: copias, arm: arm, kek: derivar(mestra, "dados"), segredo: derivar(mestra, "interno"), reparo: make(chan struct{}, 1)}
+	c.relogio.ttl = 5 * time.Second
 	for _, u := range urls {
 		n := &No{url: u, local: u == eu}
 		if n.local {
@@ -558,9 +568,25 @@ func (c *Cluster) trava(b, k string) *sync.Mutex {
 // cada gravação vira uma versão e a exclusão vira um marcador.
 func (c *Cluster) publicar(ctx context.Context, m *Meta, nos []*No, cond func(*Meta) error) error {
 	ctx = context.WithoutCancel(ctx) // cliente que desiste não deixa gravação pela metade
+	if c.unico() && !interno(m.B) {
+		c.saida.RLock()
+		defer c.saida.RUnlock()
+	}
 	est, err := c.estadoVersoes(ctx, m.B)
 	if err != nil {
 		return err
+	}
+	regra, err := c.regraDe(ctx, m.B)
+	if err != nil {
+		return err
+	}
+	if regra != nil {
+		est = versAtivo // com trava, o versionamento não é suspenso
+	}
+	if !m.Del && !interno(m.B) { // a trava nasce com o objeto, no mesmo registro
+		if err := regra.travarNovo(m); err != nil {
+			return err
+		}
 	}
 	if c.unico() {
 		t := c.trava(m.B, m.K)
@@ -623,12 +649,39 @@ func (c *Cluster) publicar(ctx context.Context, m *Meta, nos []*No, cond func(*M
 		// Foi apagado antes do versionamento. A marca sai do lugar agora, e um
 		// servidor que perdeu a exclusão faria da cópia velha a versão "null".
 		morta := &Meta{B: bVersoes, K: chaveVersao(m.B, m.K, vidNulo), V: ant.V, Vid: vidNulo, Seq: ant.seq(), Del: true, Mod: time.Now().UnixMilli()}
-		if err := c.espalhar(ctx, morta, c.donos(m.B, m.K)); err != nil {
+		// Mas se a marca é a sobra de uma exclusão que falhou, há uma "null" viva.
+		if x, err := c.nula(ctx, m.B, m.K); err != nil && !errors.Is(err, errMudanca) {
+			return err
+		} else if !x.vivo() {
+			if err := c.espalhar(ctx, morta, c.donos(m.B, m.K)); err != nil {
+				return err
+			}
+		}
+	}
+	if err := c.espalhar(ctx, m, nos); err != nil || c.unico() {
+		return err
+	}
+	// Só com o objeto já na maioria: ou quem remove o balde o encontra na lista,
+	// ou a marca da remoção é vista aqui.
+	if c.segura != nil && !interno(m.B) && !m.Del && !m.Marca {
+		if err := c.segura(ctx, m.B); err != nil {
 			return err
 		}
 	}
-	if err := c.espalhar(ctx, m, nos); err != nil || est == "" || c.unico() {
-		return err
+	if est == "" {
+		if !m.Del || interno(m.B) {
+			return nil
+		}
+		// O versionamento pode ter sido ligado depois da leitura do balde. Quem já
+		// guardou versões daqui faria o objeto voltar: a exclusão vira marcador.
+		if est, err = c.estadoVersoesAgora(ctx, m.B); err != nil || est == "" {
+			return err
+		}
+		m.Del, m.Marca, m.V = false, true, proximaVersao(m)
+		m.numerar(est)
+		if err := c.espalhar(ctx, m, nos); err != nil {
+			return err
+		}
 	}
 	// Quem passou na frente pode ter sido apagado de vez no meio-tempo. Quem
 	// apagou não viu esta versão; então é aqui que ela vira a vigente.
@@ -1261,12 +1314,14 @@ type Estado struct {
 	Total       int64  `json:"total"`
 	Corrompidos int64  `json:"leituras_corrompidas"`
 	Perdidos    int64  `json:"sem_copia_boa"`
+	Presas      int64  `json:"recusados_pela_trava"`
 	Reparo      int64  `json:"ultimo_reparo"`
 	Distribuido bool   `json:"distribuido"` // a última mudança de servidores terminou; falta em servidor desatualizado
 	Hora        int64  `json:"hora"`
 	Config      string `json:"config"`
 	Erro        string `json:"erro,omitempty"`
 	Versiona    bool   `json:"versiona"` // entende versionamento; falta em servidor desatualizado
+	Trava       bool   `json:"trava"`    // entende a trava de objetos
 }
 
 func (c *Cluster) config() string {
@@ -1285,7 +1340,7 @@ func (c *Cluster) estadoLocal() Estado {
 		e.Frios, e.FriosTam = c.arm.friosCache()
 		e.PoraoLivre, e.PoraoTotal = discoDe(c.arm.p.dir)
 	}
-	return Estado{Frios: e.Frios, FriosTam: e.FriosTam, PoraoLivre: e.PoraoLivre, PoraoTotal: e.PoraoTotal, Servidor: c.eu.url, NoAr: true, Livre: l, Total: t, Corrompidos: c.corrompidos.Load(), Perdidos: c.perdidos.Load(), Reparo: c.ultReparo.Load(), Distribuido: c.distribuido.Load(), Hora: time.Now().UnixMilli(), Config: c.config(), Versiona: true}
+	return Estado{Frios: e.Frios, FriosTam: e.FriosTam, PoraoLivre: e.PoraoLivre, PoraoTotal: e.PoraoTotal, Servidor: c.eu.url, NoAr: true, Livre: l, Total: t, Corrompidos: c.corrompidos.Load(), Perdidos: c.perdidos.Load(), Presas: c.presas.Load(), Reparo: c.ultReparo.Load(), Distribuido: c.distribuido.Load(), Hora: time.Now().UnixMilli(), Config: c.config(), Versiona: true, Trava: true}
 }
 
 func (c *Cluster) estados(ctx context.Context) []Estado {
@@ -1383,7 +1438,7 @@ func (c *Cluster) entregar(ctx context.Context, n *No, m *Meta) error {
 func (c *Cluster) reparar(ctx context.Context) (enviados int, completo bool) {
 	inicio := c.distribuicoes(ctx)
 	completo = true
-	perdidos := map[string]bool{}
+	perdidos, presas := map[string]bool{}, map[string]bool{}
 	perdeu := func(m *Meta) {
 		perdidos[m.Blob] = true
 		if _, ja := c.avisados.LoadOrStore(m.Blob, true); !ja {
@@ -1440,11 +1495,41 @@ func (c *Cluster) reparar(ctx context.Context) (enviados int, completo bool) {
 					x, err = c.noMeta(ctx, n, m.B, m.K)
 					falta = m.viraNula(x)
 				}
+				// A V mais nova lá pode ser de uma sobra: a versão travada precisa
+				// estar lá de verdade antes de sair daqui.
+				prot := false
+				if err == nil && !falta && v > m.V && m.vivo() && (m.B == bVersoes || m.Vid == "" && !interno(m.B)) {
+					if prot, err = c.arm.temProtegida(m); err == nil && prot {
+						var tem bool
+						tem, err = c.temTravada(ctx, n, m)
+						falta = !tem
+					}
+				}
 				if err == nil && !falta {
 					continue
 				}
 				if err == nil {
-					err = c.entregar(ctx, n, m)
+					if err = c.entregar(ctx, n, m); err == nil && prot {
+						var tem bool
+						if tem, err = c.temTravada(ctx, n, m); err == nil && !tem {
+							err = errTravada
+						}
+					}
+				}
+				if ehErro(err, errTravada) {
+					// Lá há outra, travada, que esta não pode trocar.
+					p, e := c.arm.temProtegida(m)
+					if e == nil && !p && m.vivo() && m.versaoS3() == vidNulo {
+						err = c.entregar(ctx, n, m.propria())
+					} else {
+						// Uma exclusão recusada não segura a mudança de servidores: lá a
+						// travada passa à frente dela. A travada segura, até estar lá.
+						todos, completo = false, completo && e == nil && !p
+						presas[m.B+"\x00"+m.K] = true
+						b, k := origem(m.B, m.K)
+						slog.Warn("a trava de objetos recusou um registro", "servidor", n.url, "balde", b, "objeto", k, "versao", m.versaoS3(), "exclusao", m.Del, "travada", p)
+						continue
+					}
 				}
 				if ehErro(err, errVersaoApagada) {
 					continue // lá se sabe que esta versão foi apagada
@@ -1478,6 +1563,7 @@ func (c *Cluster) reparar(ctx context.Context) (enviados int, completo bool) {
 	}
 	if err == nil {
 		c.perdidos.Store(int64(len(perdidos)))
+		c.presas.Store(int64(len(presas)))
 	}
 	if err != nil {
 		slog.Warn("reparo interrompido", "erro", err)

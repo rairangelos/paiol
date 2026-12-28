@@ -11,7 +11,7 @@ Armazenamento de arquivos para o seu próprio servidor, compatível com a API do
 
 > **Versão 0.2.** Passa nos testes deste repositório, mas ainda não tem histórico de uso real. Mantenha um backup separado.
 
-**Neste guia:** [O que ele faz](#o-que-ele-faz) · [Instalar](#instalar-em-um-servidor) · [Usar](#usar) · [Comandos](#comandos) · [Versões](#versões-desfazer-uma-troca-ou-exclusão) · [Porão](#porão-arquivos-parados-em-um-disco-mais-barato) · [Vários servidores](#crescer-para-vários-servidores) · [Segurança](#segurança) · [Backup](#backup) · [Atualizar](#atualizar) · [Resolver problemas](#resolver-problemas) · [Desinstalar](#desinstalar) · [Configuração](#configuração)
+**Neste guia:** [O que ele faz](#o-que-ele-faz) · [Instalar](#instalar-em-um-servidor) · [Usar](#usar) · [Comandos](#comandos) · [Versões](#versões-desfazer-uma-troca-ou-exclusão) · [Etiquetas](#etiquetas-organizar-arquivos-e-baldes) · [Trava](#trava-impedir-que-um-arquivo-seja-apagado) · [Porão](#porão-arquivos-parados-em-um-disco-mais-barato) · [Vários servidores](#crescer-para-vários-servidores) · [Segurança](#segurança) · [Backup](#backup) · [Atualizar](#atualizar) · [Resolver problemas](#resolver-problemas) · [Desinstalar](#desinstalar) · [Configuração](#configuração)
 
 ## O que ele faz
 
@@ -26,6 +26,8 @@ Armazenamento de arquivos para o seu próprio servidor, compatível com a API do
 | Criptografia | todo conteúdo cifrado no disco (AES-256-GCM) |
 | Conferência | MD5, SHA e CRC no envio; dano no disco é detectado na leitura e numa vistoria semanal |
 | Versões | guarda o que foi sobrescrito ou apagado, para poder voltar atrás (opcional, por balde) |
+| Etiquetas | pares como `projeto=site` em arquivos e baldes, para organizar |
+| Trava | impede apagar ou trocar um arquivo até uma data (opcional, por balde) |
 | Porão | arquivos parados descem para o HD e voltam ao SSD quando usados (opcional) |
 | Cluster | 3 cópias de cada arquivo, conserto automático quando um servidor volta |
 | HTTPS | certificado automático com Caddy |
@@ -166,6 +168,72 @@ Bom saber:
 - **Não volte para uma versão anterior do Paiol depois de ligar:** ela não entende as versões e pode apagar arquivos.
 - Exclusão com segundo fator (`MfaDelete`) não existe aqui e é recusada.
 
+## Etiquetas: organizar arquivos e baldes
+
+Etiquetas são pares de chave e valor, como `projeto=site`. Dá para pôr, trocar e tirar a qualquer momento, sem reenviar o arquivo. Nos exemplos, `s3api` é o atalho da seção anterior.
+
+| Para | Comando |
+|---|---|
+| pôr ou trocar | `s3api put-object-tagging --bucket fotos --key gato.jpg --tagging 'TagSet=[{Key=projeto,Value=site}]'` |
+| ver | `s3api get-object-tagging --bucket fotos --key gato.jpg` |
+| tirar todas | `s3api delete-object-tagging --bucket fotos --key gato.jpg` |
+| enviar já com etiquetas | `s3api put-object --bucket fotos --key gato.jpg --body gato.jpg --tagging 'projeto=site&ano=2026'` |
+| etiquetar o balde | `s3api put-bucket-tagging --bucket fotos --tagging 'TagSet=[{Key=setor,Value=vendas}]'` |
+
+Bom saber:
+
+- Pôr etiquetas troca a lista inteira: envie também as que quer manter.
+- São até 10 por arquivo e 50 por balde. A chave tem até 128 caracteres e o valor, até 256: letras, números, espaços e `+ - = . _ : / @`. Chaves que começam com `aws:` são recusadas.
+- A data e o conteúdo do arquivo não mudam, nem é criada uma versão nova. Com o [versionamento](#versões-desfazer-uma-troca-ou-exclusão) ligado, cada versão tem as próprias etiquetas (`--version-id ID`), e enviar o arquivo de novo começa sem nenhuma.
+- Copiar leva as etiquetas junto. Para trocá-las na cópia, use `--tagging-directive REPLACE`: sem ele, como no S3, as etiquetas do pedido são ignoradas e valem as da origem.
+- Uma chave de `leitura` vê as etiquetas; uma de `escrita` também muda as dos arquivos. As do balde, só o administrador muda. Em balde público, quem baixa sem chave não as vê.
+- **Em cluster, só use etiquetas depois de atualizar todos os servidores.** Um servidor com versão antiga do Paiol guarda o arquivo, mas perde as etiquetas sem avisar. Se isso acontecer, atualize-o e ponha as etiquetas de novo.
+
+## Trava: impedir que um arquivo seja apagado
+
+Opcional, por balde. Um arquivo com prazo não pode ser apagado de vez nem trocado até o prazo vencer, mesmo por quem tem chave de escrita. Serve para notas fiscais, contratos e backups. É a trava de objetos do S3 (Object Lock). Ligue com a chave de administrador; o [versionamento](#versões-desfazer-uma-troca-ou-exclusão) precisa estar ligado antes:
+
+```sh
+s3api put-object-lock-configuration --bucket fotos --object-lock-configuration ObjectLockEnabled=Enabled
+```
+
+São três tipos:
+
+| Tipo | Quem tira antes da hora |
+|---|---|
+| `GOVERNANCE` (com prazo) | só o administrador, pedindo isso no comando |
+| `COMPLIANCE` (com prazo) | **ninguém, nem o administrador** |
+| guarda legal (sem prazo) | qualquer chave de escrita, desligando-a |
+
+A guarda legal evita enganos, mas **não protege contra uma chave de escrita roubada**: quem a tiver pode desligar a guarda e apagar. Contra isso, use `GOVERNANCE` ou `COMPLIANCE`.
+
+> **`COMPLIANCE` não tem volta.** Um prazo de 10 anos posto por engano ocupa o disco por 10 anos: só dá para aumentar. Teste antes com `GOVERNANCE` e prazos curtos.
+
+| Para | Comando |
+|---|---|
+| travar por 30 dias tudo o que chegar sem prazo próprio | `s3api put-object-lock-configuration --bucket fotos --object-lock-configuration 'ObjectLockEnabled=Enabled,Rule={DefaultRetention={Mode=GOVERNANCE,Days=30}}'` |
+| travar um arquivo, ou aumentar o prazo | `s3api put-object-retention --bucket fotos --key gato.jpg --retention 'Mode=GOVERNANCE,RetainUntilDate=2030-12-31T00:00:00Z'` |
+| ver o prazo | `s3api get-object-retention --bucket fotos --key gato.jpg` |
+| ligar a guarda legal | `s3api put-object-legal-hold --bucket fotos --key gato.jpg --legal-hold Status=ON` (`OFF` desliga) |
+| apagar antes da hora (`GOVERNANCE`, administrador) | `s3api delete-object --bucket fotos --key gato.jpg --version-id ID --bypass-governance-retention` |
+
+Bom saber:
+
+- **A trava vale dentro do Paiol.** Quem tem acesso ao servidor ou ao disco ainda pode apagar os arquivos por fora. Mantenha o [backup](#backup).
+- A trava vale para cada versão. Apagar sem dizer a versão continua funcionando: só esconde o arquivo, e a versão travada fica guardada.
+- Depois de ligada, a trava do balde não desliga, e o versionamento não pode mais ser suspenso. O prazo padrão pode ser trocado ou retirado, e só afeta o que chegar depois.
+- O prazo padrão não é um mínimo: quem envia pode escolher outro, até menor. O máximo é 100 anos.
+- O que já estava no balde não é travado sozinho, e uma cópia não herda a trava da origem.
+- Uma chave de `escrita` pode travar arquivos, aumentar prazos e ligar ou desligar a guarda legal. Com chave roubada, isso serve para encher o disco com arquivos que não saem: cuide dela.
+- Um balde com versões travadas não pode ser removido.
+- Se apagar antes da hora responder erro 503, repita o comando: o arquivo pode continuar legível, mas já sem a proteção da trava.
+- Um envio que chega bem na hora em que o balde é removido recebe erro 404, mas o arquivo pode ter ficado guardado: ele reaparece se você criar outro balde com o mesmo nome. Se ficou com `COMPLIANCE`, o balde novo só pode ser removido quando o prazo vencer.
+- Em cluster, travar, destravar e apagar versões de vez exige todos os servidores no ar enquanto os arquivos mudam de lugar, depois de acrescentar ou retirar servidores. Se faltar algum, a resposta é erro 503, e nada é apagado.
+- **O prazo segue o relógio do servidor.** Mantenha o NTP ligado: com um servidor só, quem adianta o relógio vence a trava. Em cluster, vale o relógio mais atrasado entre os servidores no ar.
+- Ao enviar um arquivo já com trava, o cliente precisa mandar `Content-MD5` ou `x-amz-checksum-*`. A AWS CLI e o boto3 atuais já fazem isso.
+- Em cluster, ligar exige todos os servidores no ar e atualizados, e leva alguns segundos. Travar um arquivo de antes do versionamento (versão `null`) exige no ar todos os servidores que o guardam.
+- **Não use uma versão anterior do Paiol depois de ligar.** Num servidor só, ela ignora a trava e apaga. Em cluster, se um servidor antigo entrar, os atualizados recusam as exclusões dele enquanto forem maioria, mas o que for enviado por ele fica sem o prazo padrão, e uma mudança na configuração do balde feita por ele desliga a trava para os envios novos. Atualize-o e ligue de novo.
+
 ## Porão: arquivos parados em um disco mais barato
 
 Opcional e desligado de fábrica. Precisa de um segundo disco, de preferência um HD.
@@ -208,7 +276,7 @@ Com 3 ou mais servidores, cada arquivo fica em 3 deles. Um pode cair sem parar l
 
 **Enquanto a mudança não termina:** depois de criar o cluster, acrescentar, retirar ou esvaziar um servidor, `paiol estado` mostra `Mudança de servidores: em andamento`. Com todos no ar, tudo funciona. Se um cair, ler e gravar arquivos continua funcionando, mas respondem erro 503, em vez de uma resposta incompleta ou errada: listar; criar, remover ou configurar um balde; e o que depende de saber que um arquivo não existe, como baixar um que só o servidor fora do ar pode ter ou apagar uma versão. Traga o servidor de volta. Tire-o da lista só se ele não for voltar: o que só ele tinha se perde.
 
-**Retirar um servidor:** com todos no ar (se algum esteve fora há pouco, espere 10 minutos, para ele receber o que perdeu), tire o endereço da lista nos que ficam e reinicie-os. Retire um por vez e espere `Mudança de servidores: terminada` em `paiol estado` antes do próximo.
+**Retirar um servidor:** com todos no ar (se algum esteve fora há pouco, espere 10 minutos, para ele receber o que perdeu), tire o endereço da lista nos que ficam e reinicie-os. Retire um por vez e espere `Mudança de servidores: terminada` em `paiol estado` antes do próximo. Para pôr de volta um servidor retirado, **esvazie antes a pasta de dados dele**. Com os dados antigos, uma gravação que falhou antes da retirada pode reaparecer como a versão mais nova, e uma exclusão que falhou pode tirar arquivos e versões sem trava. As versões travadas não se perdem, mas, até a mudança terminar, ler a versão `null` de um arquivo travado pode mostrar outro conteúdo, e gravar ou apagar nele pode dar erro 503 ou `AccessDenied`. Depois, se for mais novo que o travado, o outro conteúdo fica como uma versão separada, que dá para apagar. Ela não recebe o prazo padrão do balde: se quiser protegê-la, trave-a.
 
 | Servidores | Cópias | Pode cair | Espaço útil |
 |---|---|---|---|
@@ -217,6 +285,8 @@ Com 3 ou mais servidores, cada arquivo fica em 3 deles. Um pode cair sem parar l
 | 3 | 3 | 1 | 33% |
 | 6 | 3 | 1 com garantia | 33% |
 
+Remover um balde em cluster leva uns 6 segundos: o Paiol espera para ter certeza de que nenhum arquivo está chegando nele.
+
 Um servidor fora do ar por 9 dias ou mais se recusa a voltar com os dados antigos, para não ressuscitar arquivos apagados. Esvazie a pasta de dados dele e inicie de novo.
 
 ## Segurança
@@ -224,7 +294,7 @@ Um servidor fora do ar por 9 dias ou mais se recusa a voltar com os dados antigo
 - Todo conteúdo é cifrado no disco com AES-256-GCM, com uma chave por arquivo. Alteração ou dano é detectado na leitura; em cluster, outra cópia assume.
 - Pedidos exigem assinatura AWS V4. Cada chave alcança só os baldes indicados, para ler ou gravar.
 - Baldes nascem privados. Balde público permite baixar arquivos pelo link, nunca listar ou gravar.
-- **Nomes de arquivos, tamanhos e metadados não são cifrados no disco.** Não ponha dados pessoais em nomes de arquivos.
+- **Nomes de arquivos, tamanhos, metadados e etiquetas não são cifrados no disco.** Não ponha dados pessoais neles.
 - A porta 9001 (conversa entre servidores) exige assinatura, mas deve ficar só na rede privada. O Docker publica portas por fora do `ufw`: confira o `IP_PRIVADO`.
 - Os comandos de administração só funcionam de dentro do servidor, mesmo com a senha certa.
 - Balde público ocupa no máximo metade dos pedidos simultâneos. O Paiol não limita acessos por IP: contra ataques de volume, ponha uma CDN ou um firewall na frente.
@@ -246,7 +316,7 @@ git pull
 sudo ./instalar.sh
 ```
 
-O instalador já traz suas respostas anteriores: é só confirmar com Enter. Os arquivos ficam no lugar, e o serviço para por alguns segundos. Não volte para uma versão anterior depois de usar o Porão, porque ela não enxerga os arquivos que estão no HD, nem depois de ligar o [versionamento](#versões-desfazer-uma-troca-ou-exclusão) em algum balde, porque ela pode apagar versões guardadas.
+O instalador já traz suas respostas anteriores: é só confirmar com Enter. Os arquivos ficam no lugar, e o serviço para por alguns segundos. Não volte para uma versão anterior depois de usar o Porão, porque ela não enxerga os arquivos que estão no HD, nem depois de ligar o [versionamento](#versões-desfazer-uma-troca-ou-exclusão) em algum balde, porque ela pode apagar versões guardadas. Uma versão anterior também não conhece as [etiquetas](#etiquetas-organizar-arquivos-e-baldes): elas podem se perder. E ignora a [trava](#trava-impedir-que-um-arquivo-seja-apagado): pode apagar arquivos travados.
 
 **Em cluster**, atualize um servidor por vez, sem parar no meio, e espere cada um aparecer no ar em `paiol estado` antes do próximo. Com 3 ou mais servidores, ler e gravar arquivos funciona o tempo todo. Vindo da versão 0.2 ou anterior, até todos estarem atualizados:
 
@@ -267,12 +337,13 @@ sudo docker compose logs --tail 50 paiol
 |---|---|
 | `SignatureDoesNotMatch` | segredo errado, ou um proxy no caminho trocou o cabeçalho `Host` |
 | `InvalidAccessKeyId` | a chave foi removida ou digitada errado: `paiol chave listar` |
-| `AccessDenied` | a chave não alcança esse balde, ou é só de leitura |
+| `AccessDenied` | a chave não alcança esse balde, ou é só de leitura; ao apagar uma versão, ela pode estar [travada](#trava-impedir-que-um-arquivo-seja-apagado) |
 | `RequestTimeTooSkewed` | relógio errado no cliente ou no servidor; ative o NTP |
 | O cliente procura `balde.arquivos.exemplo.com.br` | ligue o modo "path style" no cliente, como nos exemplos de [Usar](#usar) |
 | `InsufficientStorage` | disco cheio; o Paiol reserva 1 GB (`PAIOL_MIN_LIVRE_MB`) |
 | `ServiceUnavailable` | em cluster, há servidores demais fora do ar, ou um só fora antes de a mudança de servidores terminar: `paiol estado` |
 | `arquivos sem nenhuma cópia boa`, em `paiol estado` | o conteúdo se estragou em todos os servidores que o tinham. Os registros do servidor dessa linha dizem o balde e o nome (`arquivo sem nenhuma cópia boa`). Envie o arquivo de novo ou apague-o; o resto não é afetado. Não retire esse servidor antes. Depois de uma mudança de servidores, baixá-lo pode responder que ele não existe |
+| `registros recusados pela trava de objetos`, em `paiol estado` | um servidor guarda algo que uma versão [travada](#trava-impedir-que-um-arquivo-seja-apagado) impede de levar aos outros, em geral a sobra de uma operação que falhou. Costuma sumir na volta seguinte do reparo. Se continuar, veja nos registros do servidor dessa linha o balde e o nome (`a trava de objetos recusou um registro`), e não retire nenhum servidor antes de resolver |
 | "PAIOL_CHAVE_MESTRA diferente" | o `.env` não é o original; restaure a sua cópia |
 | "O HD está montado?" | monte o HD do Porão e rode `sudo docker compose up -d` |
 | HTTPS não funciona | confira se o domínio aponta para o servidor, as portas 80 e 443 e `sudo docker compose logs caddy` |
@@ -287,7 +358,7 @@ Isso para o Paiol e **mantém os arquivos**, nas pastas `PAIOL_PASTA_DADOS` e `P
 
 ## O que não tem
 
-Regras de expiração (e a API de Lifecycle do S3; o Porão é configurado pela linha de comando), trava de objetos, etiquetas, políticas em JSON, ACL por arquivo, KMS, envio por formulário HTML e painel web. Pedidos desses recursos recebem erro claro (`NotImplemented`), em vez de serem ignorados. Gravação condicional (`If-None-Match`) funciona só com um servidor.
+Regras de expiração (e a API de Lifecycle do S3; o Porão é configurado pela linha de comando), políticas em JSON, ACL por arquivo, KMS, envio por formulário HTML e painel web. Pedidos desses recursos recebem erro claro (`NotImplemented`), em vez de serem ignorados. Gravação condicional (`If-None-Match`) funciona só com um servidor.
 
 ## Configuração
 
@@ -324,4 +395,4 @@ sudo python3 testes/porao.py ./paiol                    # Porão, com dois disco
 sudo python3 testes/carga.py ./paiol                    # mede o impacto nos usuários
 ```
 
-`s3.go` traz a API; `auth.go`, as assinaturas; `cluster.go`, a replicação; `armazem.go`, o disco; `versoes.go`, o versionamento; `porao.go`, o Porão; `cripto.go`, a cifra. Dependências em `terceiros/`: [bbolt](https://github.com/etcd-io/bbolt) (MIT) e golang.org/x/sys (BSD).
+`s3.go` traz a API; `auth.go`, as assinaturas; `cluster.go`, a replicação; `armazem.go`, o disco; `versoes.go`, o versionamento; `etiquetas.go`, as etiquetas; `trava.go`, a trava de objetos; `porao.go`, o Porão; `cripto.go`, a cifra. Dependências em `terceiros/`: [bbolt](https://github.com/etcd-io/bbolt) (MIT) e golang.org/x/sys (BSD).

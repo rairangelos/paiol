@@ -26,6 +26,20 @@ type noTeste struct {
 	fora atomic.Bool
 	// filtro, se houver, atende o pedido interno no lugar do servidor quando devolve true.
 	filtro atomic.Pointer[func(w http.ResponseWriter, r *http.Request) bool]
+	// envio, se houver, fica no caminho dos pedidos que este servidor faz aos outros.
+	envio atomic.Pointer[func(r *http.Request, seguir http.RoundTripper) (*http.Response, error)]
+}
+
+type transporte struct {
+	n *noTeste
+	http.RoundTripper
+}
+
+func (x transporte) RoundTrip(r *http.Request) (*http.Response, error) {
+	if f := x.n.envio.Load(); f != nil {
+		return (*f)(r, x.RoundTripper)
+	}
+	return x.RoundTripper.RoundTrip(r)
 }
 
 // subirTeste cria n servidores de verdade, em pastas temporárias, com o balde "bal".
@@ -59,6 +73,7 @@ func subirTeste(t *testing.T, n, copias int) []*noTeste {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { s.c.arm.db.Close() })
+		s.c.http.Transport = transporte{nos[i], s.c.http.Transport}
 		s.c.distribuido.Store(true) // começaram todos juntos, vazios
 		nos[i].Servidor = s
 	}
@@ -89,7 +104,7 @@ func (n *noTeste) por(t *testing.T, k, texto string) string {
 
 func (n *noTeste) apagar(t *testing.T, k, vid string) *Meta {
 	t.Helper()
-	m, err := n.apagarObjeto(context.Background(), "bal", k, vid)
+	m, err := n.apagarObjeto(context.Background(), "bal", k, vid, false)
 	if err != nil {
 		t.Fatal("apagar", k, vid, err)
 	}
@@ -527,7 +542,7 @@ func TestServidorForaEReparo(t *testing.T) {
 	if err := a.c.gravar(context.Background(), &Meta{B: "bal", K: "k"}, strings.NewReader("y"), 1, nil); !errors.Is(err, errQuorum) {
 		t.Fatal("gravou sem maioria", err)
 	}
-	if _, err := a.apagarObjeto(context.Background(), "bal", "k", v1); !errors.Is(err, errQuorum) {
+	if _, err := a.apagarObjeto(context.Background(), "bal", "k", v1, false); !errors.Is(err, errQuorum) {
 		t.Fatal("apagou sem maioria", err)
 	}
 	b.fora.Store(false)
@@ -576,7 +591,7 @@ func TestExclusoesSimultaneas(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if _, err := nos[i%len(nos)].apagarObjeto(context.Background(), "bal", "k", v); err != nil {
+				if _, err := nos[i%len(nos)].apagarObjeto(context.Background(), "bal", "k", v, false); err != nil {
 					t.Error(err)
 				}
 			}()
