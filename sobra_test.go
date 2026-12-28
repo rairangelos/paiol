@@ -393,6 +393,127 @@ func TestTravadaChegaATodosOsDonos(t *testing.T) {
 	}
 }
 
+// O disco antigo não traz sobra nenhuma, só o conteúdo que a travada trocou enquanto
+// ele estava fora: não pode impedir as gravações novas de chegarem a ele.
+func TestConteudoVelhoNaoRecusaONovo(t *testing.T) {
+	ctx := context.Background()
+	for _, padrao := range []RegraTrava{{}, {Modo: modoGov, Dias: 1}} {
+		for _, velhos := range []int{1, 2} {
+			t.Run(fmt.Sprintf("%d velhos, padrão %q", velhos, padrao.Modo), func(t *testing.T) {
+				t.Parallel()
+				g := novoGrupo(t, 4)
+				nos := g.ligar(3, 0, 1, 2, 3)
+				if err := nos[0].criarBaldeNome(ctx, "bal"); err != nil {
+					t.Fatal(err)
+				}
+				var ks []string
+				for i := 0; len(ks) < 8; i++ {
+					k := fmt.Sprint("k", i)
+					if d := nos[0].c.donos("bal", k); slices.Contains(d, nos[0].c.nos[0]) && slices.Contains(d, nos[0].c.nos[1]) {
+						ks = append(ks, k)
+						nos[3].por(t, k, "velha")
+					}
+				}
+				assentar(t, nos)
+				nos = g.ligar(2, []int{0, 1, 2, 3}[velhos:]...)
+				assentar(t, nos)
+				for _, k := range ks {
+					nos[0].por(t, k, "travada")
+				}
+				travarBalde(t, nos, padrao)
+				seqs, vids := map[string]int64{}, map[string]string{}
+				for _, k := range ks {
+					nos[0].travar(t, k, vidNulo, reterAte(modoConf, daqui(48*time.Hour), false))
+					m, err := nos[0].lerObjeto(ctx, "bal", k, vidNulo)
+					if err != nil {
+						t.Fatal(err)
+					}
+					seqs[k], vids[k] = m.seq(), nos[0].por(t, k, "nova")
+				}
+				assentar(t, nos)
+				for _, l := range [][]int{{0, 1, 2, 3}, {0, 1, 3}, {0, 1}} {
+					nos = g.ligar(min(3, len(l)), l...)
+					assentar(t, nos)
+					for _, k := range ks {
+						if a, b := noDisco(t, nos, k, vidNulo, seqs[k]), noDisco(t, nos, k, vids[k], seqDoVid(vids[k])); a < g.copias || b < g.copias {
+							t.Errorf("%v: %s: %d cópias da travada e %d da nova, esperava %d", l, k, a, b, g.copias)
+						}
+						for _, n := range nos {
+							espera(t, n.le(k, ""), "nova")
+							espera(t, n.le(k, vidNulo), "travada")
+							if n.c.presas.Load() != 0 {
+								t.Error("recusados pela trava:", n.c.presas.Load())
+							}
+						}
+						concorda(t, nos, k)
+					}
+					semOrfaos(nos)
+					integro(t, nos)
+				}
+				for _, k := range ks {
+					for _, n := range nos {
+						n.por(t, k, "outra")
+						espera(t, nos[0].le(k, ""), "outra")
+					}
+				}
+			})
+		}
+	}
+}
+
+// Antes de a mudança terminar, a exclusão que falhou pode ser o que os donos têm de
+// mais novo. Ela não apagou nada, e o cliente não pode ouvir que sim.
+func TestExclusaoQueFalhouNaoRespondeSucesso(t *testing.T) {
+	ctx := context.Background()
+	g := novoGrupo(t, 5)
+	nos := g.ligar(3, 0, 1, 2, 3)
+	if err := nos[0].criarBaldeNome(ctx, "bal"); err != nil {
+		t.Fatal(err)
+	}
+	versionar(t, nos, versSuspenso)
+	assentar(t, nos)
+	var ks []string
+	for i := 0; len(ks) < 12; i++ {
+		k := fmt.Sprint("k", i)
+		if d := nos[0].c.donos("bal", k); !slices.Contains(d, nos[0].c.nos[0]) || !slices.Contains(d, nos[0].c.nos[1]) {
+			continue
+		}
+		ks = append(ks, k)
+		nos[2].por(t, k, "travada")
+		m, err := nos[2].c.registro(ctx, "bal", k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range nos[:2] {
+			if err := n.c.arm.confirmar(lapide(m)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	nos = g.ligar(2, 2, 3)
+	travarBalde(t, nos, RegraTrava{})
+	assentar(t, nos)
+	for i, k := range ks {
+		nos[0].travar(t, k, vidNulo, []func(*Trava, time.Time) error{reterAte(modoConf, daqui(48*time.Hour), false), reterAte(modoGov, daqui(48*time.Hour), false)}[i%2])
+	}
+	nos = g.ligar(3, 0, 1, 2, 3, 4)
+	for i, k := range ks {
+		for _, n := range nos {
+			n.baldes.tirar("bal")
+			if s := n.exclui(k, vidNulo, false); s != "AccessDenied" {
+				t.Errorf("%s: %q", k, s)
+			}
+			if s := n.exclui(k, vidNulo, true); i%2 == 0 && s != "AccessDenied" {
+				t.Errorf("%s, com bypass: %q", k, s)
+			}
+		}
+	}
+	assentar(t, nos)
+	for i, k := range ks {
+		espera(t, nos[i%5].le(k, vidNulo), "travada")
+	}
+}
+
 // Se a trava foi desfeita no meio, a mesma gravação pode estar aqui como "null" e
 // como versão própria: tirar uma não leva o conteúdo da outra.
 func TestNullSeparadaDivideOConteudo(t *testing.T) {

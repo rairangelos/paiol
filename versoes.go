@@ -339,7 +339,7 @@ func (c *Cluster) excluirVersaoFurando(ctx context.Context, b, k, vid string, fu
 	}
 	m, err := c.lerVersao(ctx, b, k, vid)
 	if errors.Is(err, errNaoExiste) {
-		if m, err = c.versaoDaMinoria(ctx, b, k, vid); m == nil {
+		if m, err = c.versaoDaMinoria(ctx, b, k, vid, fura); m == nil {
 			return nil, err
 		}
 	} else if err != nil {
@@ -431,12 +431,15 @@ func (c *Cluster) excluirVersaoFurando(ctx context.Context, b, k, vid string, fu
 // não conhece: a de uma gravação que não chegou a ser confirmada. Sem apagá-la
 // também, o reparo a espalharia depois de o cliente ouvir que ela não existe. Se
 // ela já foi apagada, garante que a maioria saiba disso.
-func (c *Cluster) versaoDaMinoria(ctx context.Context, b, k, vid string) (*Meta, error) {
+func (c *Cluster) versaoDaMinoria(ctx context.Context, b, k, vid string, fura bool) (*Meta, error) {
 	if c.unico() {
 		return nil, nil
 	}
 	if m := c.emTodos(ctx, bVersoes, chaveVersao(b, k, vid)); m != nil {
 		if m.Del {
+			if err := c.travadaEscondida(ctx, m, fura); err != nil {
+				return nil, err
+			}
 			return nil, c.espalhar(ctx, m, c.donos(b, k))
 		}
 		return m.comoObjeto(), nil

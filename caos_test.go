@@ -25,7 +25,7 @@ import (
 // semente par, o balde tem trava de objetos, e parte das versões é travada antes
 // e durante a troca: nenhuma delas sai nem perde a trava. Com semente múltipla de
 // 4, um servidor é retirado com o que falhou nele, em parte com o balde suspenso, e
-// só volta depois da trava. No fim os outros saem, um a um, e a travada continua em
+// só volta depois da trava, também com conteúdo já trocado nos outros. No fim os outros saem, um a um, e a travada continua em
 // todos os donos.
 //
 // A suíte normal dá três voltas por caso, um passo de cada vez e com semente fixa.
@@ -104,8 +104,15 @@ func novoCaos(t *testing.T, modo, nome string, travas, volta bool, de, para []in
 		nos[0].por(t, k, s)
 		x.objs = append(x.objs, &objCaos{k: k, vid: vidNulo, texto: s})
 	}
-	var sobras []*objCaos
+	var sobras, velhas []*objCaos
 	if x.volta {
+		for j := 0; len(velhas) < 6; j++ {
+			o := &objCaos{k: fmt.Sprint("velha", j), vid: vidNulo, texto: "de antes", sobra: "nada: só ficou velho"}
+			if slices.Contains(nos[1].c.donos("bal", o.k), nos[1].c.eu) {
+				nos[0].por(t, o.k, "velha")
+				velhas = append(velhas, o)
+			}
+		}
 		assentar(t, nos)
 		outros := append([]*noTeste{nos[0]}, nos[2:]...)
 		ops := []string{"gravar", "apagar", "apagar a null", "gravar e apagar a null"}
@@ -125,6 +132,10 @@ func novoCaos(t *testing.T, modo, nome string, travas, volta bool, de, para []in
 		}
 		de = append([]int{de[0]}, de[2:]...)
 		nos = x.g.ligar(copiasDe(de), de...)
+		for _, o := range velhas { // trocado enquanto ele estava fora
+			nos[0].por(t, o.k, o.texto)
+		}
+		sobras = append(sobras, velhas...)
 	}
 	if versionar(t, nos, versAtivo); travas {
 		travarBalde(t, nos, RegraTrava{})
@@ -150,6 +161,9 @@ func novoCaos(t *testing.T, modo, nome string, travas, volta bool, de, para []in
 		o.seq = m.seq()
 	}
 	x.objs = append(x.objs, sobras...)
+	for _, o := range velhas {
+		x.objs = append(x.objs, &objCaos{k: o.k, vid: nos[0].por(t, o.k, "nova"), texto: "nova"})
+	}
 	for i := range 12 {
 		k := fmt.Sprint("s", i)
 		if err := nos[0].c.gravar(ctx, &Meta{B: "solto", K: k}, strings.NewReader(k), int64(len(k)), nil); err != nil {
@@ -523,6 +537,18 @@ func (x *caos) conferir() {
 		x.nos[x.ruim].filtro.Store(nil)
 	}
 	assentar(t, x.nos)
+	vistas := map[string]bool{}
+	for _, o := range x.objs {
+		if o.vid != vidNulo && !o.tentou {
+			if q := noDisco(t, x.nos, o.k, o.vid, seqDoVid(o.vid)); q < x.g.copias {
+				x.falhou("%s/%s tem %d cópias, esperava %d", o.k, o.vid, q, x.g.copias)
+			}
+		}
+		if !vistas[o.k] {
+			vistas[o.k] = true
+			concorda(t, x.nos, o.k)
+		}
+	}
 	for i, n := range x.nos {
 		n.baldes.tirar("bal")
 		for _, o := range x.objs {

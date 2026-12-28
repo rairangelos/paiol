@@ -430,6 +430,41 @@ func (c *Cluster) autorizarExclusao(ctx context.Context, m *Meta, fura bool) (us
 	return true, c.mudarRegistro(ctx, bTravas, chave, marcar)
 }
 
+// travadaEscondida procura, em todos os servidores, uma versão travada que morta,
+// uma exclusão que falhou, esconde. O reparo ainda vai desfazer essa exclusão.
+func (c *Cluster) travadaEscondida(ctx context.Context, morta *Meta, fura bool) error {
+	b, _ := origem(morta.B, morta.K)
+	if r, err := c.regraDe(ctx, b); err != nil || r == nil {
+		return err
+	}
+	reg := c.emTodos(ctx, bTravas, morta.K)
+	for _, n := range c.nos {
+		x, err := c.noMeta(ctx, n, bVersoes, morta.K)
+		if err != nil || !x.vivo() {
+			continue
+		}
+		if certa, err := morta.exclusaoCerta(x.seq()); err != nil || certa {
+			return err
+		}
+		t, err := travaDaVersao(reg, x)
+		if err != nil {
+			return err
+		}
+		if t == (Trava{}) || t.Apagada {
+			continue
+		}
+		hora, err := c.horaSegura(ctx)
+		if err != nil {
+			return err
+		}
+		if err := t.impede(hora, fura); err != nil {
+			return err
+		}
+		return errQuorum // pode sair, mas só depois do reparo
+	}
+	return nil
+}
+
 // esquecerTrava tira, em cluster, o registro que não serve mais. Se falhar, só
 // sobra ele no índice.
 func (c *Cluster) esquecerTrava(ctx context.Context, chave string, se func(*Trava) bool) {
@@ -609,6 +644,9 @@ func conferirNula(tx *bolt.Tx, b, k string, m *Meta) error {
 	x, err := lerIdx(tx, chaveIdx(bVersoes, chaveVersao(b, k, vidNulo)))
 	if err != nil || !x.vivo() || x.seq() == m.seq() {
 		return err
+	}
+	if t, err := travaViva(tx, b, k, vidNulo); err != nil || t != nil && t.Seq == x.seq() && m.seq() < t.Seq {
+		return err // m é mais velha: a travada, que está aqui, já a trocou
 	}
 	if p, err := protegida(tx, x); err != nil || !p {
 		return err
