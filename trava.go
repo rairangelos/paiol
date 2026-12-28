@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -25,6 +26,14 @@ import (
 //
 // Quem apaga uma versão passa antes pelo mesmo registro e a marca como Apagada.
 // Travar e apagar disputam ali: só um dos dois é confirmado.
+//
+// A versão "null" é a única que pode ter conteúdos diferentes em cada servidor:
+// uma gravação que falhou, ou o disco antigo de quem volta para a lista. Quando a
+// trava protege um deles:
+//   - ele chega a todos os donos, e uma mudança de servidores só termina com ele lá;
+//   - outro mais velho já foi trocado por ele, e pode sair;
+//   - outro mais novo pode ter sido confirmado a alguém: nunca se perde. Vira uma
+//     versão própria (veja propria), com o mesmo id em todos os servidores.
 
 const (
 	bTravas = "_travas" // mesma chave de _versoes
@@ -327,6 +336,20 @@ func (c *Cluster) mudarTravaLocal(chave string, f func(*Meta) (*Meta, error)) er
 // um servidor que ainda se lembre do balde sem versionamento (veja conferirTrava).
 func (c *Cluster) nulaEmTodos(ctx context.Context, b, k string, seq int64) error {
 	chave := chaveVersao(b, k, vidNulo)
+	// Antes de levar qualquer coisa: outra mais nova pode ter sido confirmada, e
+	// quem a gravou a conhece por "null".
+	for _, n := range c.donos(b, k) {
+		for _, id := range [][2]string{{bVersoes, chave}, {b, k}} {
+			x, err := c.noMeta(ctx, n, id[0], id[1])
+			if err != nil {
+				return eNullOcupada
+			}
+			if x.vivo() && x.versaoS3() == vidNulo && x.seq() > seq {
+				c.pedirReparo()
+				return eNullOcupada
+			}
+		}
+	}
 	for _, id := range [][2]string{{bTravas, chave}, {bVersoes, chave}, {b, k}} {
 		m, err := c.registro(ctx, id[0], id[1])
 		if err != nil {
@@ -355,35 +378,6 @@ func (c *Cluster) nulaEmTodos(ctx context.Context, b, k string, seq int64) error
 	return nil
 }
 
-// nulaTravada troca n, a "null" mais nova, pela que a trava protege, se for
-// outra: n é então a sobra de uma gravação que falhou, e os donos da travada não
-// a aceitam como vigente.
-func (c *Cluster) nulaTravada(ctx context.Context, b, k string, n *Meta) (*Meta, error) {
-	if r, err := c.regraDe(ctx, b); err != nil || r == nil {
-		return n, err
-	}
-	reg, err := c.registro(ctx, bTravas, chaveVersao(b, k, vidNulo))
-	if err != nil || !reg.vivo() {
-		return n, err
-	}
-	t, err := reg.lerTrava()
-	if err != nil || t == nil || t.Apagada || t.Seq == n.seq() {
-		return n, err
-	}
-	var falha error
-	for _, no := range c.nos {
-		for _, id := range [][2]string{{bVersoes, reg.K}, {b, k}} {
-			x, err := c.noMeta(ctx, no, id[0], id[1])
-			if err != nil {
-				falha = errQuorum
-			} else if x.vivo() && x.versaoS3() == vidNulo && x.seq() == t.Seq {
-				return x.comoVersao(), nil
-			}
-		}
-	}
-	return n, falha
-}
-
 // autorizarExclusao marca a versão como Apagada, se a trava deixar. usou diz se
 // o balde ou a versão têm trava; sem ela não há o que marcar, nem pedido a mais
 // aos outros servidores. Se este ainda não souber que a trava foi ligada, quem
@@ -393,8 +387,8 @@ func (c *Cluster) nulaTravada(ctx context.Context, b, k string, n *Meta) (*Meta,
 // Se uma queda impedir o resto, a versão continua legível, não aceita trava, e
 // sai quando pedirem a exclusão de novo.
 func (c *Cluster) autorizarExclusao(ctx context.Context, m *Meta, fura bool) (usou bool, err error) {
-	if m.Marca {
-		return false, nil // marcador não se trava
+	if m.Marca && m.versaoS3() != vidNulo {
+		return false, nil // marcador não se trava, mas o "null" pode esconder a "null" travada
 	}
 	chave := chaveVersao(m.B, m.K, m.versaoS3())
 	// Enquanto os registros mudam de dono, nem este servidor nem uma maioria sabe
@@ -599,7 +593,9 @@ func (a *Armazem) conferirTrava(tx *bolt.Tx, m *Meta) error {
 		if err != nil {
 			return err
 		}
-		if t != nil && t.Seq != m.seq() {
+		if t != nil && m.seq() < t.Seq {
+			return errVersaoApagada // a travada já a trocou
+		} else if t != nil && t.Seq != m.seq() {
 			return errTravada
 		}
 		return conferirNula(tx, b, k, m)
@@ -607,21 +603,62 @@ func (a *Armazem) conferirTrava(tx *bolt.Tx, m *Meta) error {
 	return nil
 }
 
-// conferirNula recusa que m e outra "null" guardada aqui disputem o lugar, se uma
-// delas está travada: nenhuma das duas se perde.
+// conferirNula recusa que m tome o lugar de outra "null" guardada aqui, se ela
+// estiver protegida.
 func conferirNula(tx *bolt.Tx, b, k string, m *Meta) error {
 	x, err := lerIdx(tx, chaveIdx(bVersoes, chaveVersao(b, k, vidNulo)))
 	if err != nil || !x.vivo() || x.seq() == m.seq() {
 		return err
 	}
-	for _, y := range []*Meta{x, m} {
-		if p, err := protegida(tx, y); err != nil {
-			return err
-		} else if p {
-			return errTravada
+	if p, err := protegida(tx, x); err != nil || !p {
+		return err
+	}
+	return errTravada
+}
+
+// propria devolve m, uma "null", como versão com id próprio. O id sai do conteúdo:
+// todos os servidores chegam ao mesmo, sem combinar.
+func (m *Meta) propria() *Meta {
+	r := m.comoVersao()
+	b, k := origem(r.B, r.K)
+	r.Vid = fmt.Sprintf("%s%.16s", inicioVid(r.Seq), r.Blob+strings.Repeat("0", 16)) // marcador não tem conteúdo
+	r.K = chaveVersao(b, k, r.Vid)
+	return r
+}
+
+// separarNula libera o lugar da "null" para a travada: outra mais nova, guardada
+// aqui, passa a ser uma versão própria.
+func (a *Armazem) separarNula(tx *bolt.Tx, b, k string) (mexidos []*Meta, err error) {
+	t, err := travaViva(tx, b, k, vidNulo)
+	if err != nil || t == nil {
+		return nil, err
+	}
+	for _, id := range [][2]string{{bVersoes, chaveVersao(b, k, vidNulo)}, {b, k}} {
+		x, err := lerIdx(tx, chaveIdx(id[0], id[1]))
+		if err != nil {
+			return nil, err
+		}
+		if !x.vivo() || x.versaoS3() != vidNulo || x.seq() <= t.Seq {
+			continue
+		}
+		p := x.propria()
+		if _, _, err := a.trocarRegistro(tx, p); err != nil {
+			return nil, err
+		}
+		mexidos = append(mexidos, p)
+		if p, err = lerIdx(tx, chaveIdx(p.B, p.K)); err != nil {
+			return nil, err
+		}
+		if id[0] == b && p.vivo() {
+			_, _, err = a.trocarRegistro(tx, novoVigente(b, k, p, versaoTroca(x.V)))
+		} else { // se já a apagaram, acertarVigente traz o certo
+			err = tx.Bucket(bktMeta).Delete(chaveIdx(id[0], id[1]))
+		}
+		if err != nil {
+			return nil, err
 		}
 	}
-	return nil
+	return mexidos, nil
 }
 
 // porVersao põe uma versão em _versoes. A protegida passa à frente de uma

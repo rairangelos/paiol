@@ -1,10 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -84,10 +89,13 @@ func TestSobraNaoTiraATravada(t *testing.T) {
 		copias     int   // quando todos voltam
 		fixa       bool  // a lista não muda
 		semTravada bool  // e os donos de alguns são só os que têm a sobra
+		suspenso   bool  // a sobra ocupa também o lugar da "null" em _versoes
 	}{
 		{nome: "um retirado", n: 3, sobras: 1, menos: []int{1, 2}, copias: 3},
 		{nome: "um retirado, com 2 cópias", n: 3, sobras: 1, menos: []int{1, 2}, copias: 2},
 		{nome: "dois retirados", n: 4, sobras: 2, menos: []int{2, 3}, copias: 2, semTravada: true},
+		{nome: "um retirado, suspenso", n: 3, sobras: 1, menos: []int{1, 2}, copias: 3, suspenso: true},
+		{nome: "dois retirados, suspenso", n: 4, sobras: 2, menos: []int{2, 3}, copias: 2, semTravada: true, suspenso: true},
 		{nome: "lista fixa", n: 3, sobras: 1, fixa: true},
 	} {
 		for _, sobra := range []string{"gravar", "apagar", "apagar a null", "gravar e apagar a null"} {
@@ -103,6 +111,9 @@ func TestSobraNaoTiraATravada(t *testing.T) {
 						nos := g.ligar(3, todos...)
 						if err := nos[0].criarBaldeNome(ctx, "bal"); err != nil {
 							t.Fatal(err)
+						}
+						if onde.suspenso {
+							versionar(t, nos, versSuspenso)
 						}
 						assentar(t, nos)
 						var ks []string
@@ -193,9 +204,6 @@ func TestSobraNaoTiraATravada(t *testing.T) {
 							if x, err := reg.lerTrava(); err != nil || x.Seq != seq || x.Apagada {
 								t.Errorf("%s: a trava passou para outro conteúdo: %+v %v", k, x, err)
 							}
-							if sobra == "gravar" {
-								continue // as duas ficam guardadas, e a leitura pode mostrar a outra
-							}
 							if q < g.copias {
 								t.Errorf("%s: só %d cópias da travada", k, q)
 							}
@@ -211,8 +219,8 @@ func TestSobraNaoTiraATravada(t *testing.T) {
 	}
 }
 
-// A sobra de uma gravação pode ter ficado só como versão. Os donos da travada não a
-// aceitam como vigente, e insistir nela não pode segurar a mudança de servidores.
+// A sobra de uma gravação pode ter ficado só como versão, sem ser a vigente. Os donos
+// da travada não a aceitam como "null", e isso não pode segurar a mudança.
 func TestSobraNaoSeguraAMudanca(t *testing.T) {
 	ctx := context.Background()
 	for _, com := range [][]int{{2}, {1, 2}} {
@@ -266,22 +274,305 @@ func TestSobraNaoSeguraAMudanca(t *testing.T) {
 			nos = g.ligar(3, 0, 1, 2, 3)
 			assentar(t, nos)
 			for _, k := range ks {
-				if noDisco(t, nos, k, vidNulo, seqs[k]) == 0 {
-					t.Errorf("%s: a versão travada sumiu", k)
+				if q := noDisco(t, nos, k, vidNulo, seqs[k]); q != 3 {
+					t.Errorf("%s: %d cópias da travada", k, q)
 				}
+				// Uma versão que sai devolve o lugar à mais nova, que é a sobra.
 				v := nos[0].por(t, k, "nova")
-				cod := nos[0].exclui(k, v, false)
-				if len(com) > 1 {
-					continue // a maioria tem a sobra: a travada fica guardada, e não volta a vigente
-				}
-				// Uma versão que sai devolve o lugar à travada, não à sobra.
-				espera(t, cod, "")
-				if m, err := nos[0].c.registro(ctx, "bal", k); err != nil || m.seq() != seqs[k] {
-					t.Errorf("%s: vigente %+v %v", k, m, err)
-				}
+				espera(t, nos[0].exclui(k, v, false), "")
+				espera(t, nos[0].le(k, ""), "falhou")
+				espera(t, nos[0].le(k, vidNulo), "travada")
 			}
 			assentar(t, nos)
 		})
+	}
+}
+
+// Os donos voltam com a sobra de um PUT, e os que têm a travada saem um a um: a cada
+// mudança terminada, todos os donos têm a travada, e a sobra virou outra versão.
+func TestTravadaChegaATodosOsDonos(t *testing.T) {
+	ctx := context.Background()
+	for _, est := range []string{"", versSuspenso} {
+		for _, copias := range []int{3, 2} {
+			t.Run(fmt.Sprintf("%q com %d cópias", est, copias), func(t *testing.T) {
+				t.Parallel()
+				g := novoGrupo(t, 4)
+				nos := g.ligar(3, 0, 1, 2, 3)
+				if err := nos[0].criarBaldeNome(ctx, "bal"); err != nil {
+					t.Fatal(err)
+				}
+				if est != "" {
+					versionar(t, nos, est)
+				}
+				assentar(t, nos)
+				velhos := copias - 1
+				seqs, sobras := map[string]int64{}, map[string]int64{}
+				for i := 0; len(seqs) < 8; i++ {
+					k := fmt.Sprint("k", i)
+					if d := nos[0].c.donos("bal", k); !slices.Contains(d, nos[0].c.nos[0]) || !slices.Contains(d, nos[0].c.nos[1]) {
+						continue
+					}
+					nos[3].por(t, k, "travada")
+					nos[0].falhar(t, nos[1:], "gravar", k)
+					m, err := nos[0].c.arm.meta("bal", k)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if velhos == 2 {
+						if err := nos[0].c.entregar(ctx, nos[0].c.nos[1], m); err != nil {
+							t.Fatal(err)
+						}
+					}
+					seqs[k], sobras[k] = 0, m.seq()
+				}
+				nos = g.ligar(2, []int{0, 1, 2, 3}[velhos:]...)
+				travarBalde(t, nos, RegraTrava{})
+				assentar(t, nos)
+				for k := range seqs {
+					nos[0].travar(t, k, vidNulo, reterAte(modoConf, daqui(48*time.Hour), false))
+					m, err := nos[0].lerObjeto(ctx, "bal", k, vidNulo)
+					if err != nil {
+						t.Fatal(err)
+					}
+					seqs[k] = m.seq()
+				}
+				listas := [][]int{{0, 1, 2, 3}, {0, 1, 3}, {0, 1}}
+				if copias == 2 {
+					listas = [][]int{{0, 1, 2, 3}, {0, 1, 2}, {0, 1}}
+				}
+				for _, l := range listas {
+					nos = g.ligar(min(copias, len(l)), l...)
+					assentar(t, nos)
+					var levados atomic.Int64
+					conta := func(_ http.ResponseWriter, r *http.Request) bool {
+						if strings.HasPrefix(r.URL.Path, "/i/blob") && r.Method != "GET" {
+							levados.Add(1)
+						}
+						return false
+					}
+					for _, n := range nos {
+						n.filtro.Store(&conta)
+					}
+					repararTodos(t, nos)
+					if q := levados.Load(); q != 0 {
+						t.Errorf("%v: com tudo no lugar, o reparo levou %d conteúdos", l, q)
+					}
+					for k, seq := range seqs {
+						if q := noDisco(t, nos, k, vidNulo, seq); q < g.copias {
+							t.Errorf("%v: %s: %d cópias da travada, esperava %d", l, k, q, g.copias)
+						}
+						vid := inicioVid(sobras[k])
+						vs, _, _ := nos[0].lista(t, k, "", "", "", 10)
+						if len(vs) != 2 || !strings.HasPrefix(vs[0], k+" "+vid) || vs[1] != k+" null" {
+							t.Errorf("%v: %s: versões %q", l, k, vs)
+							continue
+						}
+						for _, n := range nos {
+							espera(t, n.le(k, vidNulo), "travada")
+							espera(t, n.le(k, ""), "falhou")
+							espera(t, n.exclui(k, vidNulo, false), "AccessDenied")
+						}
+						concorda(t, nos, k)
+					}
+					semOrfaos(nos)
+					integro(t, nos)
+				}
+				// A sobra sai como qualquer versão, e a travada volta a ser a vigente.
+				for k := range seqs {
+					vs, _, _ := nos[0].lista(t, k, "", "", "", 1)
+					vid := strings.TrimRight(strings.TrimPrefix(vs[0], k+" "), "*")
+					espera(t, nos[1].exclui(k, vid, false), "")
+					espera(t, nos[0].le(k, ""), "travada")
+					nos[0].por(t, k, "nova")
+					espera(t, nos[1].le(k, ""), "nova")
+				}
+				assentar(t, nos)
+				integro(t, nos)
+			})
+		}
+	}
+}
+
+// Se a trava foi desfeita no meio, a mesma gravação pode estar aqui como "null" e
+// como versão própria: tirar uma não leva o conteúdo da outra.
+func TestNullSeparadaDivideOConteudo(t *testing.T) {
+	for i := range 4 {
+		nos := subirTeste(t, 3, 3)
+		versionar(t, nos, versSuspenso)
+		nos[0].por(t, "k", "uma")
+		assentar(t, nos)
+		a := nos[1].c.arm
+		m, err := a.meta(bVersoes, chaveVersao("bal", "k", vidNulo))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i%2 == 1 { // o vigente é outro
+			versionar(t, nos, versAtivo)
+			nos[0].por(t, "k", "nova")
+			assentar(t, nos)
+		}
+		p := m.propria()
+		if err := a.confirmar(p); err != nil {
+			t.Fatal(err)
+		}
+		sai, fica := p, m
+		if i > 1 {
+			sai, fica = m, p
+		}
+		if err := a.confirmar(lapide(sai)); err != nil {
+			t.Fatal(err)
+		}
+		l, err := a.abrirBlob(fica.Blob, 0)
+		if err != nil {
+			t.Fatal(i, "o conteúdo se perdeu: ", err)
+		}
+		l.Close()
+		if d, err := a.donoDoBlob(fica.Blob); err != nil || d == nil {
+			t.Error(i, "conteúdo sem dono", d, err)
+		}
+	}
+}
+
+// Com o balde suspenso, a sobra de uma exclusão é um marcador com o id "null". Quem
+// o lê antes do reparo não pode ouvir que apagou a "null": a travada volta.
+func TestMarcadorQueSobrouNaoApagaANull(t *testing.T) {
+	ctx := context.Background()
+	g := novoGrupo(t, 5)
+	nos := g.ligar(3, 0, 1, 2)
+	if err := nos[0].criarBaldeNome(ctx, "bal"); err != nil {
+		t.Fatal(err)
+	}
+	versionar(t, nos, versSuspenso)
+	assentar(t, nos)
+	for i := range 20 {
+		k := fmt.Sprint("k", i)
+		nos[1].por(t, k, "travada")
+		nos[0].falhar(t, nos[1:], "apagar", k)
+	}
+	nos = g.ligar(2, 1, 2)
+	travarBalde(t, nos, RegraTrava{})
+	for i := range 20 {
+		nos[0].travar(t, fmt.Sprint("k", i), vidNulo, guarda("ON"))
+	}
+	assentar(t, nos)
+	nos = g.ligar(3, 0, 1, 2, 3, 4)
+	for _, n := range nos { // o reparo leva os baldes e as travas primeiro, e parou aí
+		for _, b := range []string{bBaldes, bTravas} {
+			l, _, err := nos[1].c.arm.listar(b, "", "", 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range l {
+				if n != nos[0] {
+					if err := n.c.arm.confirmar(m); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		}
+	}
+	for i := range 20 {
+		espera(t, nos[i%5].exclui(fmt.Sprint("k", i), vidNulo, true), "AccessDenied")
+	}
+	assentar(t, nos)
+	for i := range 20 {
+		espera(t, nos[i%5].le(fmt.Sprint("k", i), vidNulo), "travada")
+	}
+}
+
+// A mudança de servidores não termina sem a travada em todos os donos, e o que a
+// trava recusou aparece no estado.
+func TestTravadaRecusadaSeguraAMudanca(t *testing.T) {
+	ctx := context.Background()
+	g := novoGrupo(t, 3)
+	nos := g.ligar(2, 0, 1)
+	if err := nos[0].criarBaldeNome(ctx, "bal"); err != nil {
+		t.Fatal(err)
+	}
+	nos[0].por(t, "k", "travada")
+	travarBalde(t, nos, RegraTrava{})
+	nos[0].travar(t, "k", vidNulo, guarda("ON"))
+	assentar(t, nos)
+	nos = g.ligar(3, 0, 1, 2)
+	recusa := func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/i/confirmar" {
+			return false
+		}
+		corpo, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(corpo))
+		if !strings.Contains(string(corpo), "\"null\"") {
+			return false
+		}
+		b := []byte(errTravada.Error())
+		w.Header().Set("X-Paiol-Assinatura", nos[2].c.assinarResposta(r.Header.Get("X-Paiol-Assinatura"), 500, b))
+		w.WriteHeader(500)
+		w.Write(b)
+		return true
+	}
+	nos[2].filtro.Store(&recusa)
+	for range 3 {
+		for _, n := range nos[:2] {
+			if _, ok := n.c.reparar(ctx); ok || n.c.estadoLocal().Presas == 0 {
+				t.Fatalf("completo %v, recusados %d", ok, n.c.estadoLocal().Presas)
+			}
+		}
+	}
+	nos[2].filtro.Store(nil)
+	assentar(t, nos)
+	if q := nos[0].c.estadoLocal().Presas; q != 0 {
+		t.Error("recusados:", q)
+	}
+}
+
+// Das outras "null", a mais velha que a travada já foi trocada por ela e não volta;
+// a mais nova fica, com id próprio, e a travada entra no lugar dela.
+func TestOrdemDasNulls(t *testing.T) {
+	a := subirTeste(t, 1, 1)[0].c.arm
+	nova := func() *Meta {
+		m := &Meta{B: "bal", K: "k", V: proximaVersao(nil), Tam: 1, Blob: hexAleatorio(16)}
+		m.numerar(versSuspenso)
+		var err error
+		if m.Sha, _, err = a.gravarBlob(m.Blob, bytes.NewReader(make([]byte, tamCifrado(1))), ""); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	velha, travada, sobra := nova(), nova(), nova()
+	reg := &Meta{B: bTravas, K: travada.comoVersao().K, V: proximaVersao(nil)}
+	if err := reg.porTrava(Trava{Guarda: "ON", Seq: travada.Seq}); err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range []*Meta{sobra, reg, travada.comoVersao()} {
+		if err := a.confirmar(x); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, x := range []*Meta{velha, velha.comoVersao()} {
+		if err := a.confirmar(x); !errors.Is(err, errVersaoApagada) {
+			t.Error("a mais velha:", err)
+		}
+	}
+	for _, x := range []*Meta{sobra, sobra.comoVersao()} {
+		if err := a.confirmar(x); !errors.Is(err, errTravada) {
+			t.Error("a mais nova:", err)
+		}
+	}
+	p := sobra.propria()
+	antiga := *sobra // de antes do versionamento, chega de novo
+	antiga.Vid, antiga.Seq = "", 0
+	if err := a.confirmar(&antiga); !errors.Is(err, errTravada) {
+		t.Error(err)
+	}
+	if d, err := a.donoDoBlob(sobra.Blob); err != nil || d == nil || d.K != p.K {
+		t.Errorf("dono do conteúdo: %+v %v", d, err)
+	}
+	for id, seq := range map[[2]string]int64{{bVersoes, reg.K}: travada.Seq, {bVersoes, p.K}: sobra.Seq, {"bal", "k"}: sobra.Seq} {
+		if m, err := a.meta(id[0], id[1]); err != nil || !m.vivo() || m.seq() != seq {
+			t.Errorf("%q: %+v %v", id, m, err)
+		}
+	}
+	if vig, _ := a.meta("bal", "k"); vig.Vid != p.Vid || !reVid.MatchString(p.Vid) {
+		t.Error("vigente:", vig.Vid, p.Vid)
 	}
 }
 

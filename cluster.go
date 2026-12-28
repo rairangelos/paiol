@@ -50,6 +50,7 @@ type Cluster struct {
 	// sinais para a tela de estado
 	corrompidos atomic.Int64
 	perdidos    atomic.Int64 // conteúdos sem nenhuma cópia boa, na última volta do reparo
+	presas      atomic.Int64 // registros que a trava de objetos recusou em outro servidor, na mesma volta
 	avisados    sync.Map     // os que já foram para os registros
 	ultReparo   atomic.Int64
 	// versiona diz o estado do versionamento de um balde ("" = nunca ligado).
@@ -1313,6 +1314,7 @@ type Estado struct {
 	Total       int64  `json:"total"`
 	Corrompidos int64  `json:"leituras_corrompidas"`
 	Perdidos    int64  `json:"sem_copia_boa"`
+	Presas      int64  `json:"recusados_pela_trava"`
 	Reparo      int64  `json:"ultimo_reparo"`
 	Distribuido bool   `json:"distribuido"` // a última mudança de servidores terminou; falta em servidor desatualizado
 	Hora        int64  `json:"hora"`
@@ -1338,7 +1340,7 @@ func (c *Cluster) estadoLocal() Estado {
 		e.Frios, e.FriosTam = c.arm.friosCache()
 		e.PoraoLivre, e.PoraoTotal = discoDe(c.arm.p.dir)
 	}
-	return Estado{Frios: e.Frios, FriosTam: e.FriosTam, PoraoLivre: e.PoraoLivre, PoraoTotal: e.PoraoTotal, Servidor: c.eu.url, NoAr: true, Livre: l, Total: t, Corrompidos: c.corrompidos.Load(), Perdidos: c.perdidos.Load(), Reparo: c.ultReparo.Load(), Distribuido: c.distribuido.Load(), Hora: time.Now().UnixMilli(), Config: c.config(), Versiona: true, Trava: true}
+	return Estado{Frios: e.Frios, FriosTam: e.FriosTam, PoraoLivre: e.PoraoLivre, PoraoTotal: e.PoraoTotal, Servidor: c.eu.url, NoAr: true, Livre: l, Total: t, Corrompidos: c.corrompidos.Load(), Perdidos: c.perdidos.Load(), Presas: c.presas.Load(), Reparo: c.ultReparo.Load(), Distribuido: c.distribuido.Load(), Hora: time.Now().UnixMilli(), Config: c.config(), Versiona: true, Trava: true}
 }
 
 func (c *Cluster) estados(ctx context.Context) []Estado {
@@ -1436,7 +1438,7 @@ func (c *Cluster) entregar(ctx context.Context, n *No, m *Meta) error {
 func (c *Cluster) reparar(ctx context.Context) (enviados int, completo bool) {
 	inicio := c.distribuicoes(ctx)
 	completo = true
-	perdidos := map[string]bool{}
+	perdidos, presas := map[string]bool{}, map[string]bool{}
 	perdeu := func(m *Meta) {
 		perdidos[m.Blob] = true
 		if _, ja := c.avisados.LoadOrStore(m.Blob, true); !ja {
@@ -1514,14 +1516,23 @@ func (c *Cluster) reparar(ctx context.Context) (enviados int, completo bool) {
 						}
 					}
 				}
+				if ehErro(err, errTravada) {
+					// Lá há outra, travada, que esta não pode trocar.
+					p, e := c.arm.temProtegida(m)
+					if e == nil && !p && m.vivo() && m.versaoS3() == vidNulo {
+						err = c.entregar(ctx, n, m.propria())
+					} else {
+						// Uma exclusão recusada não segura a mudança de servidores: lá a
+						// travada passa à frente dela. A travada segura, até estar lá.
+						todos, completo = false, completo && e == nil && !p
+						presas[m.B+"\x00"+m.K] = true
+						b, k := origem(m.B, m.K)
+						slog.Warn("a trava de objetos recusou um registro", "servidor", n.url, "balde", b, "objeto", k, "versao", m.versaoS3(), "exclusao", m.Del, "travada", p)
+						continue
+					}
+				}
 				if ehErro(err, errVersaoApagada) {
 					continue // lá se sabe que esta versão foi apagada
-				}
-				if ehErro(err, errTravada) {
-					// Os donos têm outra, travada, que esta não pode trocar. Ela não
-					// segura a mudança de servidores, e fica aqui.
-					todos = false
-					continue
 				}
 				if errors.Is(err, errPerdido) {
 					if x, e := c.arm.meta(m.B, m.K); e == nil && x != nil && x.V == m.V {
@@ -1552,6 +1563,7 @@ func (c *Cluster) reparar(ctx context.Context) (enviados int, completo bool) {
 	}
 	if err == nil {
 		c.perdidos.Store(int64(len(perdidos)))
+		c.presas.Store(int64(len(presas)))
 	}
 	if err != nil {
 		slog.Warn("reparo interrompido", "erro", err)

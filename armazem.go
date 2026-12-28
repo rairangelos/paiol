@@ -181,6 +181,10 @@ func (a *Armazem) confirmarIndice(ms []*Meta) (apagar []string, recusado, err er
 		}
 		st, err := os.Stat(p)
 		if err != nil || st.Size() != tamCifrado(m.Tam) {
+			// Sem pedir o conteúdo do que a trava vai recusar.
+			if err := a.db.View(func(tx *bolt.Tx) error { return a.conferirTrava(tx, m) }); err != nil {
+				return nil, nil, err
+			}
 			return nil, nil, errSemBlob
 		}
 	}
@@ -221,12 +225,20 @@ func (a *Armazem) confirmarIndice(ms []*Meta) (apagar []string, recusado, err er
 // pode ter trocado de dono. recusado é o motivo de ele não ter entrado.
 func (a *Armazem) aplicar(tx *bolt.Tx, m *Meta) (mexidos []*Meta, recusado, err error) {
 	if m.B == bTravas {
-		_, _, err := a.trocarRegistro(tx, m)
-		return nil, nil, err
+		if _, _, err = a.trocarRegistro(tx, m); err == nil {
+			b, k := origem(m.B, m.K)
+			mexidos, err = a.separarNula(tx, b, k)
+		}
+		return mexidos, nil, err
 	}
 	b, k := origem(m.B, m.K)
-	mexidos = []*Meta{m}
-	if err := a.conferirTrava(tx, m); errors.Is(err, errTravada) {
+	if !interno(b) {
+		if mexidos, err = a.separarNula(tx, b, k); err != nil {
+			return nil, nil, err
+		}
+	}
+	mexidos = append(mexidos, m)
+	if err := a.conferirTrava(tx, m); errors.Is(err, errTravada) || errors.Is(err, errVersaoApagada) {
 		return mexidos, err, nil
 	} else if err != nil {
 		return nil, nil, err
@@ -391,7 +403,11 @@ func acertarDono(tx *bolt.Tx, x *Meta) (sobra string, err error) {
 		return "", nil
 	}
 	b, k := origem(x.B, x.K)
-	for _, id := range [][]byte{chaveIdx(bVersoes, chaveVersao(b, k, x.versaoS3())), chaveIdx(b, k)} {
+	ids := [][]byte{chaveIdx(bVersoes, chaveVersao(b, k, x.versaoS3()))}
+	if !interno(b) { // a "null" separada pode estar aqui com os dois nomes
+		ids = append(ids, chaveIdx(bVersoes, chaveVersao(b, k, vidNulo)), chaveIdx(bVersoes, x.propria().K))
+	}
+	for _, id := range append(ids, chaveIdx(b, k)) {
 		r, err := lerIdx(tx, id)
 		if err != nil {
 			return "", err

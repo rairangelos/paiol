@@ -24,7 +24,9 @@ import (
 // depois, que nada confirmado se perde nem volta (veja distribuicao.go). Com
 // semente par, o balde tem trava de objetos, e parte das versões é travada antes
 // e durante a troca: nenhuma delas sai nem perde a trava. Com semente múltipla de
-// 4, um servidor é retirado com o que falhou nele, e só volta depois da trava.
+// 4, um servidor é retirado com o que falhou nele, em parte com o balde suspenso, e
+// só volta depois da trava. No fim os outros saem, um a um, e a travada continua em
+// todos os donos.
 //
 // A suíte normal dá três voltas por caso, um passo de cada vez e com semente fixa.
 // A longa repete com outras sementes, e também com tudo ao mesmo tempo:
@@ -45,15 +47,12 @@ type objCaos struct {
 
 func (o *objCaos) travado() bool { return o.ate > 0 || o.guarda }
 
-// serve diz se s é uma leitura aceitável. A gravação que falhou e a travada ficam
-// as duas guardadas, e a leitura pode mostrar qualquer uma.
-func (o *objCaos) serve(s string) bool { return s == o.texto || o.sobra == "gravar" && s == "falhou" }
-
 type caos struct {
 	t        *testing.T
 	g        *grupo
 	modo     string
 	travas   bool // o balde "bal" tem trava de objetos
+	volta    bool // o servidor 1 saiu e voltou com o que falhou nele
 	nome     string
 	para     []int
 	nos      []*noTeste
@@ -95,7 +94,7 @@ func (x *caos) lento(sorte func(int) int) *func(http.ResponseWriter, *http.Reque
 func novoCaos(t *testing.T, modo, nome string, travas, volta bool, de, para []int, r *rand.Rand) *caos {
 	t.Helper()
 	ctx := context.Background()
-	x := &caos{t: t, g: novoGrupo(t, 5), modo: modo, travas: travas, nome: nome, para: para, ruim: -1, marcas: map[string]bool{}, soltos: map[string]map[string]bool{}, velhos: map[string]map[string]bool{}}
+	x := &caos{t: t, g: novoGrupo(t, 5), modo: modo, travas: travas, volta: volta && len(de) > 1, nome: nome, para: para, ruim: -1, marcas: map[string]bool{}, soltos: map[string]map[string]bool{}, velhos: map[string]map[string]bool{}}
 	nos := x.g.ligar(copiasDe(de), de...)
 	if err := errors.Join(nos[0].criarBaldeNome(ctx, "bal"), nos[0].criarBaldeNome(ctx, "solto")); err != nil {
 		t.Fatal(err)
@@ -106,11 +105,15 @@ func novoCaos(t *testing.T, modo, nome string, travas, volta bool, de, para []in
 		x.objs = append(x.objs, &objCaos{k: k, vid: vidNulo, texto: s})
 	}
 	var sobras []*objCaos
-	if volta && len(de) > 1 {
+	if x.volta {
 		assentar(t, nos)
 		outros := append([]*noTeste{nos[0]}, nos[2:]...)
-		for i, op := range []string{"gravar", "apagar", "apagar a null", "gravar e apagar a null"} {
-			for j := 0; len(sobras) < 4*(i+1); j++ {
+		ops := []string{"gravar", "apagar", "apagar a null", "gravar e apagar a null"}
+		for i, op := range append(ops, ops...) {
+			if i == len(ops) {
+				versionar(t, nos, versSuspenso)
+			}
+			for j := 0; len(sobras) < 3*(i+1); j++ {
 				o := &objCaos{k: fmt.Sprint("sobra", i, "-", j), vid: vidNulo, texto: "de antes", sobra: op}
 				if !slices.Contains(nos[1].c.donos("bal", o.k), nos[1].c.eu) {
 					continue
@@ -245,12 +248,9 @@ func (x *caos) conferirTravas(n *noTeste) {
 		if !o.travado() {
 			continue
 		}
-		if s := n.le(o.k, o.vid); !o.serve(s) {
+		if s := n.le(o.k, o.vid); s != o.texto {
 			x.falhou("%s: %s/%s está travada e tem %q, esperava %q (sobra de %s)", n.c.eu.url, o.k, o.vid, s, o.texto, o.sobra)
 			continue
-		}
-		if o.sobra != "" && noDisco(x.t, x.nos, o.k, o.vid, o.seq) == 0 {
-			x.falhou("%s: a travada sumiu (sobra de %s)", o.k, o.sobra)
 		}
 		m, err := n.lerObjeto(ctx, "bal", o.k, o.vid)
 		if err != nil {
@@ -258,10 +258,10 @@ func (x *caos) conferirTravas(n *noTeste) {
 			continue
 		}
 		if o.seq != 0 && m.seq() != o.seq {
-			if s := n.exclui(o.k, o.vid, true); s != "AccessDenied" {
-				x.falhou("%s: apagar a sobra de %s: %q", n.c.eu.url, o.k, s)
-			}
-			continue
+			x.falhou("%s: %s: a null é outra", n.c.eu.url, o.k)
+		}
+		if q := noDisco(x.t, x.nos, o.k, o.vid, m.seq()); q < x.g.copias {
+			x.falhou("%s/%s está travada e tem %d cópias, esperava %d (sobra de %s)", o.k, o.vid, q, x.g.copias, o.sobra)
 		}
 		t, err := n.c.travaDe(ctx, m)
 		if err != nil || o.ate > 0 && (t.Modo != modoConf || t.Ate < o.ate) || o.guarda && t.Guarda != "ON" || t.Apagada {
@@ -479,6 +479,20 @@ func (x *caos) tudoJunto() {
 	fundo.Wait()
 }
 
+// semOrfaos tira o que a falha entre levar o conteúdo e confirmá-lo deixa.
+func semOrfaos(nos []*noTeste) {
+	for _, n := range nos {
+		ontem := time.Now().Add(-25 * time.Hour)
+		filepath.WalkDir(filepath.Join(n.c.arm.dir, "blobs"), func(p string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() {
+				os.Chtimes(p, ontem, ontem)
+			}
+			return nil
+		})
+		n.c.arm.limparOrfaos()
+	}
+}
+
 func (x *caos) conferir() {
 	t, ctx := x.t, context.Background()
 	t.Helper()
@@ -513,7 +527,7 @@ func (x *caos) conferir() {
 		n.baldes.tirar("bal")
 		for _, o := range x.objs {
 			s := n.le(o.k, o.vid)
-			if o.apagou && s != "NoSuchVersion" || !o.tentou && !o.serve(s) || !o.serve(s) && s != "NoSuchVersion" {
+			if o.apagou && s != "NoSuchVersion" || !o.tentou && s != o.texto || s != o.texto && s != "NoSuchVersion" {
 				x.falhou("servidor %d: %s/%s tem %q, esperava %q (tentou apagar %v, apagou %v)", i, o.k, o.vid, s, o.texto, o.tentou, o.apagou)
 			}
 		}
@@ -544,26 +558,31 @@ func (x *caos) conferir() {
 			x.falhou("mudança de balde perdida: %s", id)
 		}
 	}
-	for _, n := range x.nos { // a falha entre levar o conteúdo e confirmá-lo deixa sobras
-		ontem := time.Now().Add(-25 * time.Hour)
-		filepath.WalkDir(filepath.Join(n.c.arm.dir, "blobs"), func(p string, d fs.DirEntry, err error) error {
-			if err == nil && !d.IsDir() {
-				os.Chtimes(p, ontem, ontem)
-			}
-			return nil
-		})
-		n.c.arm.limparOrfaos()
-	}
+	semOrfaos(x.nos)
 	integro(t, x.nos)
 	// Feita a mudança, qualquer um pode cair.
 	x.nos[0].fora.Store(true)
 	for _, o := range x.objs {
-		if s := x.nos[1].le(o.k, o.vid); !o.tentou && !o.serve(s) {
+		if s := x.nos[1].le(o.k, o.vid); !o.tentou && s != o.texto {
 			x.falhou("sem o primeiro: %s/%s tem %q", o.k, o.vid, s)
 		}
 	}
 	x.conferirTravas(x.nos[1])
 	x.nos[0].fora.Store(false)
+	if !x.volta {
+		return
+	}
+	for l := slices.Clone(x.para); len(l) > 2; { // ficam o que voltou e um outro
+		i := slices.IndexFunc(l, func(s int) bool { return s != 1 })
+		l = slices.Delete(l, i, i+1)
+		x.nos = x.g.ligar(copiasDe(l), l...)
+		assentar(t, x.nos)
+		for _, n := range x.nos {
+			x.conferirTravas(n)
+		}
+	}
+	semOrfaos(x.nos)
+	integro(t, x.nos)
 }
 
 func TestCaos(t *testing.T) {
