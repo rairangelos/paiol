@@ -36,7 +36,8 @@ type Meta struct {
 	H     map[string]string `json:"h,omitempty"`
 	Soma  map[string]string `json:"soma,omitempty"`
 	Envio string            `json:"envio,omitempty"`
-	Mod   int64             `json:"mod"` // ms
+	Etiq  map[string]string `json:"etiq,omitempty"` // etiquetas; nunca altere o mapa, troque-o
+	Mod   int64             `json:"mod"`            // ms
 	Dados json.RawMessage   `json:"dados,omitempty"`
 	// Versionamento (versoes.go). Ausentes nos objetos gravados sem ele.
 	Vid   string `json:"vid,omitempty"`   // id da versão; "null" = gravado com o versionamento suspenso

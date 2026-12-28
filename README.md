@@ -11,7 +11,7 @@ Armazenamento de arquivos para o seu próprio servidor, compatível com a API do
 
 > **Versão 0.2.** Passa nos testes deste repositório, mas ainda não tem histórico de uso real. Mantenha um backup separado.
 
-**Neste guia:** [O que ele faz](#o-que-ele-faz) · [Instalar](#instalar-em-um-servidor) · [Usar](#usar) · [Comandos](#comandos) · [Versões](#versões-desfazer-uma-troca-ou-exclusão) · [Porão](#porão-arquivos-parados-em-um-disco-mais-barato) · [Vários servidores](#crescer-para-vários-servidores) · [Segurança](#segurança) · [Backup](#backup) · [Atualizar](#atualizar) · [Resolver problemas](#resolver-problemas) · [Desinstalar](#desinstalar) · [Configuração](#configuração)
+**Neste guia:** [O que ele faz](#o-que-ele-faz) · [Instalar](#instalar-em-um-servidor) · [Usar](#usar) · [Comandos](#comandos) · [Versões](#versões-desfazer-uma-troca-ou-exclusão) · [Etiquetas](#etiquetas-organizar-arquivos-e-baldes) · [Porão](#porão-arquivos-parados-em-um-disco-mais-barato) · [Vários servidores](#crescer-para-vários-servidores) · [Segurança](#segurança) · [Backup](#backup) · [Atualizar](#atualizar) · [Resolver problemas](#resolver-problemas) · [Desinstalar](#desinstalar) · [Configuração](#configuração)
 
 ## O que ele faz
 
@@ -26,6 +26,7 @@ Armazenamento de arquivos para o seu próprio servidor, compatível com a API do
 | Criptografia | todo conteúdo cifrado no disco (AES-256-GCM) |
 | Conferência | MD5, SHA e CRC no envio; dano no disco é detectado na leitura e numa vistoria semanal |
 | Versões | guarda o que foi sobrescrito ou apagado, para poder voltar atrás (opcional, por balde) |
+| Etiquetas | pares como `projeto=site` em arquivos e baldes, para organizar |
 | Porão | arquivos parados descem para o HD e voltam ao SSD quando usados (opcional) |
 | Cluster | 3 cópias de cada arquivo, conserto automático quando um servidor volta |
 | HTTPS | certificado automático com Caddy |
@@ -166,6 +167,27 @@ Bom saber:
 - **Não volte para uma versão anterior do Paiol depois de ligar:** ela não entende as versões e pode apagar arquivos.
 - Exclusão com segundo fator (`MfaDelete`) não existe aqui e é recusada.
 
+## Etiquetas: organizar arquivos e baldes
+
+Etiquetas são pares de chave e valor, como `projeto=site`. Dá para pôr, trocar e tirar a qualquer momento, sem reenviar o arquivo. Nos exemplos, `s3api` é o atalho da seção anterior.
+
+| Para | Comando |
+|---|---|
+| pôr ou trocar | `s3api put-object-tagging --bucket fotos --key gato.jpg --tagging 'TagSet=[{Key=projeto,Value=site}]'` |
+| ver | `s3api get-object-tagging --bucket fotos --key gato.jpg` |
+| tirar todas | `s3api delete-object-tagging --bucket fotos --key gato.jpg` |
+| enviar já com etiquetas | `s3api put-object --bucket fotos --key gato.jpg --body gato.jpg --tagging 'projeto=site&ano=2026'` |
+| etiquetar o balde | `s3api put-bucket-tagging --bucket fotos --tagging 'TagSet=[{Key=setor,Value=vendas}]'` |
+
+Bom saber:
+
+- Pôr etiquetas troca a lista inteira: envie também as que quer manter.
+- São até 10 por arquivo e 50 por balde. A chave tem até 128 caracteres e o valor, até 256: letras, números, espaços e `+ - = . _ : / @`. Chaves que começam com `aws:` são recusadas.
+- A data e o conteúdo do arquivo não mudam, nem é criada uma versão nova. Com o [versionamento](#versões-desfazer-uma-troca-ou-exclusão) ligado, cada versão tem as próprias etiquetas (`--version-id ID`), e enviar o arquivo de novo começa sem nenhuma.
+- Copiar leva as etiquetas junto. Para trocá-las na cópia, use `--tagging-directive REPLACE`: sem ele, como no S3, as etiquetas do pedido são ignoradas e valem as da origem.
+- Uma chave de `leitura` vê as etiquetas; uma de `escrita` também muda as dos arquivos. As do balde, só o administrador muda. Em balde público, quem baixa sem chave não as vê.
+- **Em cluster, só use etiquetas depois de atualizar todos os servidores.** Um servidor com versão antiga do Paiol guarda o arquivo, mas perde as etiquetas sem avisar. Se isso acontecer, atualize-o e ponha as etiquetas de novo.
+
 ## Porão: arquivos parados em um disco mais barato
 
 Opcional e desligado de fábrica. Precisa de um segundo disco, de preferência um HD.
@@ -224,7 +246,7 @@ Um servidor fora do ar por 9 dias ou mais se recusa a voltar com os dados antigo
 - Todo conteúdo é cifrado no disco com AES-256-GCM, com uma chave por arquivo. Alteração ou dano é detectado na leitura; em cluster, outra cópia assume.
 - Pedidos exigem assinatura AWS V4. Cada chave alcança só os baldes indicados, para ler ou gravar.
 - Baldes nascem privados. Balde público permite baixar arquivos pelo link, nunca listar ou gravar.
-- **Nomes de arquivos, tamanhos e metadados não são cifrados no disco.** Não ponha dados pessoais em nomes de arquivos.
+- **Nomes de arquivos, tamanhos, metadados e etiquetas não são cifrados no disco.** Não ponha dados pessoais neles.
 - A porta 9001 (conversa entre servidores) exige assinatura, mas deve ficar só na rede privada. O Docker publica portas por fora do `ufw`: confira o `IP_PRIVADO`.
 - Os comandos de administração só funcionam de dentro do servidor, mesmo com a senha certa.
 - Balde público ocupa no máximo metade dos pedidos simultâneos. O Paiol não limita acessos por IP: contra ataques de volume, ponha uma CDN ou um firewall na frente.
@@ -246,7 +268,7 @@ git pull
 sudo ./instalar.sh
 ```
 
-O instalador já traz suas respostas anteriores: é só confirmar com Enter. Os arquivos ficam no lugar, e o serviço para por alguns segundos. Não volte para uma versão anterior depois de usar o Porão, porque ela não enxerga os arquivos que estão no HD, nem depois de ligar o [versionamento](#versões-desfazer-uma-troca-ou-exclusão) em algum balde, porque ela pode apagar versões guardadas.
+O instalador já traz suas respostas anteriores: é só confirmar com Enter. Os arquivos ficam no lugar, e o serviço para por alguns segundos. Não volte para uma versão anterior depois de usar o Porão, porque ela não enxerga os arquivos que estão no HD, nem depois de ligar o [versionamento](#versões-desfazer-uma-troca-ou-exclusão) em algum balde, porque ela pode apagar versões guardadas. Uma versão anterior também não conhece as [etiquetas](#etiquetas-organizar-arquivos-e-baldes): elas podem se perder.
 
 **Em cluster**, atualize um servidor por vez, sem parar no meio, e espere cada um aparecer no ar em `paiol estado` antes do próximo. Com 3 ou mais servidores, ler e gravar arquivos funciona o tempo todo. Vindo da versão 0.2 ou anterior, até todos estarem atualizados:
 
@@ -287,7 +309,7 @@ Isso para o Paiol e **mantém os arquivos**, nas pastas `PAIOL_PASTA_DADOS` e `P
 
 ## O que não tem
 
-Regras de expiração (e a API de Lifecycle do S3; o Porão é configurado pela linha de comando), trava de objetos, etiquetas, políticas em JSON, ACL por arquivo, KMS, envio por formulário HTML e painel web. Pedidos desses recursos recebem erro claro (`NotImplemented`), em vez de serem ignorados. Gravação condicional (`If-None-Match`) funciona só com um servidor.
+Regras de expiração (e a API de Lifecycle do S3; o Porão é configurado pela linha de comando), trava de objetos, políticas em JSON, ACL por arquivo, KMS, envio por formulário HTML e painel web. Pedidos desses recursos recebem erro claro (`NotImplemented`), em vez de serem ignorados. Gravação condicional (`If-None-Match`) funciona só com um servidor.
 
 ## Configuração
 
@@ -324,4 +346,4 @@ sudo python3 testes/porao.py ./paiol                    # Porão, com dois disco
 sudo python3 testes/carga.py ./paiol                    # mede o impacto nos usuários
 ```
 
-`s3.go` traz a API; `auth.go`, as assinaturas; `cluster.go`, a replicação; `armazem.go`, o disco; `versoes.go`, o versionamento; `porao.go`, o Porão; `cripto.go`, a cifra. Dependências em `terceiros/`: [bbolt](https://github.com/etcd-io/bbolt) (MIT) e golang.org/x/sys (BSD).
+`s3.go` traz a API; `auth.go`, as assinaturas; `cluster.go`, a replicação; `armazem.go`, o disco; `versoes.go`, o versionamento; `etiquetas.go`, as etiquetas; `porao.go`, o Porão; `cripto.go`, a cifra. Dependências em `terceiros/`: [bbolt](https://github.com/etcd-io/bbolt) (MIT) e golang.org/x/sys (BSD).

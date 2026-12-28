@@ -165,6 +165,31 @@ try:
     resiste(not ruins, f"marcadores maliciosos na lista de versões {ruins[:2]}")
     resiste(vivo(), "o arquivo atacado continua lá")
 
+    print("\n== Etiquetas")
+    ha = b'<!DOCTYPE d [<!ENTITY a "aaaaaaaaaa">' + b"".join(b'<!ENTITY %c "%s">' % (98 + i, b"&%c;" % (97 + i) * 10) for i in range(9)) + b"]>"
+    E = lambda d: ("<Tagging><TagSet>" + "".join(f"<Tag><Key>{k}</Key><Value>{x}</Value></Tag>" for k, x in d) + "</TagSet></Tagging>").encode()
+    T = E([("dono", "SEGREDO-ETIQ")])
+    resiste(all(st(como(RAIZ, "PUT", c, T)) in (200, 204) for c in ("/docs/segredo?tagging", "/docs?tagging", "/publico/grande?tagging", "/publico?tagging", "/fotos/a?tagging")), "(controle) o administrador etiqueta")
+    resiste(all(st(pedir(m, c, None, T if m == "PUT" else b"")) == 403 for c in ("/publico/grande?tagging", "/publico/grande?tagging&versionId=null", "/publico?tagging", "/naoexiste/x?tagging", "/publico/naoexiste?tagging") for m in ("GET", "PUT", "DELETE")), "etiquetas de balde público, sem credencial")
+    r = pedir("HEAD", "/publico/grande")
+    resiste(st(r) == 200 and b"tagging" not in r.lower() and b"tagging-count: 1" in como(RAIZ, "HEAD", "/publico/grande").lower(), "anônimo não descobre que há etiquetas")
+    resiste(all(st(como(LER, m, c, T if m == "PUT" else b"")) == 403 for m in ("PUT", "DELETE") for c in ("/fotos/a?tagging", "/fotos/a?tagging&versionId=null", "/fotos?tagging")), "chave de leitura mudando etiquetas")
+    resiste(all(st(como(ESC, m, "/fotos?tagging", T if m == "PUT" else b"")) == 403 for m in ("PUT", "DELETE")), "chave de escrita mudando etiquetas de balde")
+    rs = [como(q, m, c, T if m == "PUT" else b"") for q in (LER, ESC) for m in ("GET", "PUT", "DELETE") for c in ("/docs/segredo?tagging", f"/docs/segredo?tagging&versionId={v}", "/docs?tagging", "/docs/naoexiste?tagging", "/naoexiste/x?tagging")]
+    resiste(all(st(r) == 403 and b"SEGREDO-ETIQ" not in r for r in rs), "etiquetas de outro balde, exista ou não")
+    r = como(ESC, "PUT", "/fotos/roubo", b"", {"X-Amz-Copy-Source": "/docs/segredo", "X-Amz-Tagging-Directive": "REPLACE", "X-Amz-Tagging": "a=1"})
+    resiste(st(r) == 403, "copiar de outro balde trocando as etiquetas")
+    l = link("PUT", "/fotos/alvo", ESC)
+    resiste(st(pedir("PUT", l, {"X-Amz-Tagging": "a=1"})) == 403 and st(pedir("PUT", l + "&x-amz-tagging=a%3D1")) == 403 and st(pedir("PUT", l + "&tagging", None, T)) == 403, "pôr etiquetas com um link que não as previa")
+    ruins = {"XML bomba": ha + b"<Tagging><TagSet><Tag><Key>&j;</Key><Value>x</Value></Tag></TagSet></Tagging>", "XXE": b'<!DOCTYPE d [<!ENTITY x SYSTEM "file:///etc/passwd">]><Tagging><TagSet><Tag><Key>&x;</Key><Value>x</Value></Tag></TagSet></Tagging>',
+             "500 mil níveis": b"<a>" * 500_000, "1 MB": b"<Tagging>" + b" " * (1 << 20), "100 KB de níveis": b"<a>" * 30_000, "mil etiquetas": E([(f"k{i}", "v") for i in range(1000)]), "vazio": b"", "script": E([("a", "&lt;script&gt;")]), "quebra de linha": E([("a", "x&#13;&#10;Set-Cookie: a=1")]), "nulo": E([("a", "x\0")]), "UTF-8 quebrado": E([("a", "x")]).replace(b"x", b"\xff")}
+    passou = [k for k, x in ruins.items() for q, c in ((ESC, "/fotos/a?tagging"), (RAIZ, "/fotos?tagging")) if st(como(q, "PUT", c, x)) != 400]
+    resiste(not passou, f"XML de etiquetas malicioso {passou}")
+    passou = [x for x in ("a=%00", "a=%0d%0aSet-Cookie:x", "a=%ff", "a=%3Cscript%3E", "a=1;b=2", "%", "aws:a=1", "a=" + "x" * 5000, "&".join(f"k{i}=" for i in range(5000))) if st(como(ESC, "PUT", "/fotos/etq", b"x", {"X-Amz-Tagging": x})) != 400]
+    resiste(not passou and st(como(ESC, "GET", "/fotos/etq")) == 404, f"cabeçalho de etiquetas malicioso {passou}")
+    r = como(LER, "GET", "/fotos/a?tagging")
+    resiste(b"SEGREDO-ETIQ" in r and st(r) == 200 and b"a" * 100 in como(LER, "GET", "/fotos/a") and vivo(), "etiquetas e arquivo continuam os mesmos")
+
     print("\n== Injeção")
     c = "/fotos/a?response-content-disposition=" + up.quote("x\r\nSet-Cookie: roubo=1\r\n\r\n<script>")
     r = pedir("GET", link("GET", c))
@@ -173,7 +198,6 @@ try:
     log.flush(); resiste(not re.search(r'^\{"level":"FALSO"', open(TMP + "/log").read(), re.M), "linha falsa nos registros")
     r = como(ESC, "GET", "/fotos/" + up.quote("<script>alert(1)</script>"))
     resiste(b"<script>" not in r, "script refletido na página de erro")
-    ha = b'<!DOCTYPE d [<!ENTITY a "aaaaaaaaaa">' + b"".join(b'<!ENTITY %c "%s">' % (98 + i, b"&%c;" % (97 + i) * 10) for i in range(9)) + b"]>"
     for nome, x in {"XML bomba": ha + b"<Delete><Object><Key>&j;</Key></Object></Delete>", "XXE": b'<!DOCTYPE d [<!ENTITY x SYSTEM "file:///etc/passwd">]><Delete><Object><Key>&x;</Key></Object></Delete>', "XML com 500 mil níveis": b"<a>" * 500_000, "XML de 6 MB": b"<Delete>" + b" " * (6 << 20)}.items():
         r = como(ESC, "POST", "/fotos?delete", x)
         resiste(st(r) == 400 and b"root:" not in r, nome)
